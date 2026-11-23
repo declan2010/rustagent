@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, PermissionMode};
+use crate::config::{Config, EndpointProfile, PermissionMode};
 use crate::context::{estimate_message_tokens, estimate_messages_tokens, estimate_text_tokens};
 use crate::footer::{Footer, ProcessingClock};
 use crate::genrate::{GenerationRate, format_tokens_per_second};
@@ -343,6 +343,17 @@ fn dynamic_suffix(proc_time: Duration, rate: Option<f64>) -> String {
     }
 }
 
+/// Effective context window for a catalog model: the model may lower the
+/// configured budget, but it must never raise it. This matters for Unsloth,
+/// whose `/v1/models` advertises the model's native window (e.g. 262,144)
+/// while RustAgent's `OPENAI_CONTEXT_WINDOW` is the real working cap (64k).
+fn model_context_window(configured: u64, declared: Option<u64>) -> u64 {
+    declared
+        .filter(|value| *value > 0)
+        .map(|value| value.min(configured))
+        .unwrap_or(configured)
+}
+
 /// Automatic-compaction budget, matching MinAgent's `compactionBudget`.
 fn compaction_budget(context_window: u64) -> (u64, u64) {
     let reserve = std::cmp::min(16_384, context_window / 4);
@@ -585,6 +596,30 @@ impl Agent {
         self.selected_mode.set(mode);
     }
 
+    /// Moves the live agent to another endpoint profile. The caller persists
+    /// both profiles' models before/after this call; here we only update the
+    /// in-memory config/client and drop endpoint-specific capability caches.
+    pub fn switch_endpoint(
+        &mut self,
+        profile: EndpointProfile,
+        model: &str,
+        think: Option<String>,
+    ) {
+        self.config.endpoint_profile = profile;
+        self.config.endpoint = profile.chat_endpoint().to_string();
+        self.config.api_key = Some(profile.api_key().to_string());
+        self.config.model = model.to_string();
+        self.config.ollama_think = think;
+        // Do not carry the previous profile's window across endpoints: each
+        // profile starts from the configured cap and the selected model may
+        // only lower it.
+        self.config.context_window = self.configured_context_window;
+        self.client.context_window = self.configured_context_window;
+        self.config.input_modalities = self.configured_input_modalities.clone();
+        self.client.rebind(&self.config);
+        self.reset_usage_tracking();
+    }
+
     pub fn effective_mode(&self) -> Mode {
         self.running_mode.unwrap_or_else(|| self.selected_mode())
     }
@@ -689,12 +724,15 @@ impl Agent {
         if !self.is_local_endpoint() {
             return None;
         }
-        let (vision, audio) = self
-            .client
-            .think_info_for(&self.client.model)
-            .await
-            .map(|info| (info.vision, info.audio))
-            .unwrap_or((false, false));
+        let (vision, audio) = if self.config.endpoint_profile == EndpointProfile::Ollama {
+            self.client
+                .think_info_for(&self.client.model)
+                .await
+                .map(|info| (info.vision, info.audio))
+                .unwrap_or((false, false))
+        } else {
+            (false, false)
+        };
         let mut modalities = vec!["text".to_string()];
         let mut declared = Vec::new();
         if vision {
@@ -718,7 +756,9 @@ impl Agent {
     }
 
     pub async fn apply_effective_context_window(&mut self) -> Option<String> {
-        let declared = if self.is_local_endpoint() {
+        let declared = if self.is_local_endpoint()
+            && self.config.endpoint_profile == EndpointProfile::Ollama
+        {
             self.client
                 .think_info_for(&self.client.model)
                 .await
@@ -756,7 +796,7 @@ impl Agent {
             bail!("This model declares that it does not support tools.");
         }
         let known_context = entry.context_window.filter(|value| *value > 0);
-        let context_window = known_context.unwrap_or(self.configured_context_window);
+        let context_window = model_context_window(self.configured_context_window, known_context);
         let raw_modalities = entry.input_modalities.as_ref();
         let known_input = raw_modalities
             .map(|modalities| {
@@ -1797,6 +1837,7 @@ mod tests {
         use std::path::PathBuf;
         Config {
             endpoint: "http://127.0.0.1:1/v1/chat/completions".to_string(),
+            endpoint_profile: crate::config::EndpointProfile::Ollama,
             api_key: None,
             model: "test".to_string(),
             context_window: 8192,
@@ -1863,6 +1904,14 @@ mod tests {
 #[cfg(test)]
 mod context_window_tests {
     use super::*;
+
+    #[test]
+    fn model_context_window_never_exceeds_configured_cap() {
+        assert_eq!(model_context_window(65_536, Some(262_144)), 65_536);
+        assert_eq!(model_context_window(65_536, Some(32_768)), 32_768);
+        assert_eq!(model_context_window(65_536, None), 65_536);
+        assert_eq!(model_context_window(65_536, Some(0)), 65_536);
+    }
 
     #[test]
     fn declared_window_clamps_both_directions_with_notices() {

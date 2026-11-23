@@ -166,6 +166,48 @@ pub fn model_panel(
     lines
 }
 
+/// Builds the `/endpoint` selection panel, mirroring `model_panel` but for the
+/// two local endpoint profiles. The current profile is annotated so the user
+/// can see which one is active before switching.
+pub fn endpoint_panel(
+    labels: &[String],
+    current_index: usize,
+    selected: usize,
+    columns: usize,
+) -> Vec<String> {
+    let total = labels.len();
+    let mut lines: Vec<String> = Vec::with_capacity(total + 2);
+    let title = format!("  ┌─ ENDPOINTS · {} profile{}", total, if total == 1 { "" } else { "s" });
+    lines.push(magenta_bold(&title));
+    for (index, label) in labels.iter().enumerate() {
+        let marker = if index == selected { "›" } else { " " };
+        let mut shown_label = label.clone();
+        if index == current_index {
+            shown_label.push_str(" (current)");
+        }
+        let budget = columns.saturating_sub(6).max(1);
+        let mut shown = String::new();
+        let mut width = 0usize;
+        for character in shown_label.chars() {
+            let cw = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+            if width + cw > budget {
+                shown.push('…');
+                break;
+            }
+            shown.push(character);
+            width += cw;
+        }
+        let option = format!("  {marker} {shown}");
+        if index == selected {
+            lines.push(highlight(&option));
+        } else {
+            lines.push(muted(&option));
+        }
+    }
+    lines.push(muted("  └─ ↑/↓ select · Enter switch · Esc close"));
+    lines
+}
+
 pub fn terminal_columns() -> usize {
     terminal_size()
         .map(|(Width(width), _)| width as usize)
@@ -247,7 +289,17 @@ pub fn print_banner(config: &Config, used_tokens: u64, skills_loaded: usize, mcp
     let window = config.context_window.max(1);
     let percent = used_tokens as f64 / window as f64 * 100.0;
     let mut rows = vec![
+        ("Endpoint", config.endpoint_profile.as_str().to_string()),
         ("Model", config.model.clone()),
+        (
+            "Thinking",
+            match config.ollama_think.as_deref() {
+                None => "auto".to_string(),
+                Some("false") => "off".to_string(),
+                Some("true") => "on".to_string(),
+                Some(level) => level.to_string(),
+            },
+        ),
         (
             "Context",
             format!(
@@ -876,6 +928,16 @@ pub fn print_help() {
         "  {} {}",
         cyan_bold("/new     "),
         pale("Start a new conversation and clear the screen")
+    );
+    println!(
+        "  {} {}",
+        cyan_bold("/endpoint"),
+        pale("Switch endpoint profile (arrows or /endpoint <ollama|unsloth|1|2>)")
+    );
+    println!(
+        "  {} {}",
+        cyan_bold("/think    "),
+        pale("Set thinking: /think <auto|off|on> (Ctrl+T cycles)")
     );
     println!(
         "  {} {}",

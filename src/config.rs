@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,9 +29,88 @@ impl PermissionMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EndpointProfile {
+    Ollama,
+    Unsloth,
+}
+
+impl EndpointProfile {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "ollama" | "1" => Ok(Self::Ollama),
+            "unsloth" | "2" => Ok(Self::Unsloth),
+            _ => bail!("Unknown endpoint profile `{value}`. Use ollama or unsloth."),
+        }
+    }
+
+    pub fn from_endpoint(endpoint: &str) -> Self {
+        let lower = endpoint.to_lowercase();
+        if lower.contains(":8888") || lower.contains("unsloth") {
+            Self::Unsloth
+        } else {
+            Self::Ollama
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama",
+            Self::Unsloth => "unsloth",
+        }
+    }
+
+    pub fn base_url(self) -> &'static str {
+        match self {
+            Self::Ollama => "http://127.0.0.1:11434/v1",
+            Self::Unsloth => "http://127.0.0.1:8888/v1",
+        }
+    }
+
+    pub fn chat_endpoint(self) -> &'static str {
+        match self {
+            Self::Ollama => "http://127.0.0.1:11434/v1/chat/completions",
+            Self::Unsloth => "http://127.0.0.1:8888/v1/chat/completions",
+        }
+    }
+
+    pub fn api_key(self) -> &'static str {
+        "ollama"
+    }
+
+    pub fn default_think(self) -> Option<String> {
+        match self {
+            Self::Ollama => Some("low".to_string()),
+            Self::Unsloth => None,
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::Ollama => "qwen3.5:9b",
+            Self::Unsloth => "bartowski/RadixArk_DaisyRose-27B-GGUF",
+        }
+    }
+
+    pub fn model_env_key(self) -> &'static str {
+        match self {
+            Self::Ollama => "RUSTAGENT_OLLAMA_MODEL",
+            Self::Unsloth => "RUSTAGENT_UNSLOTH_MODEL",
+        }
+    }
+
+    pub fn think_env_key(self) -> &'static str {
+        match self {
+            Self::Ollama => "OPENAI_OLLAMA_THINK",
+            Self::Unsloth => "RUSTAGENT_UNSLOTH_THINK",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub endpoint: String,
+    pub endpoint_profile: EndpointProfile,
     pub api_key: Option<String>,
     pub model: String,
     pub context_window: u64,
@@ -150,6 +229,11 @@ fn parse_ollama_think(value: Option<&String>) -> Result<Option<String>> {
         return Ok(None);
     };
     let normalized = raw.to_lowercase();
+    // "auto" means: do not send any thinking control. Unsloth then uses the
+    // model's load-time default; Ollama falls back to its template default.
+    if normalized == "auto" {
+        return Ok(None);
+    }
     let mapped = match normalized.as_str() {
         "off" | "no" | "none" => "false",
         "on" | "yes" => "true",
@@ -209,6 +293,7 @@ pub fn global_config_path() -> Option<PathBuf> {
 /// Persists `OPENAI_MODEL=<model>` in the user config file so the selected model
 /// becomes the default for future sessions, matching MinAgent's
 /// `persistModelDefault`. Replaces an existing line or appends one.
+#[allow(dead_code)]
 pub fn persist_model_default(model: &str) -> Result<PathBuf> {
     let path = global_config_path()
         .ok_or_else(|| anyhow!("Could not determine the user config directory."))?;
@@ -220,33 +305,114 @@ pub fn persist_model_default(model: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Persists the active endpoint profile plus its model. Switching `/endpoint`
+/// writes these keys so the next session starts on the same provider and with
+/// a model id that is valid there.
+pub fn persist_endpoint(
+    profile: EndpointProfile,
+    model: &str,
+    think: Option<&str>,
+) -> Result<PathBuf> {
+    let path = global_config_path()
+        .ok_or_else(|| anyhow!("Could not determine the user config directory."))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| anyhow!("Could not create {}: {error}", parent.display()))?;
+    }
+    let think_value = think
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("auto")
+        .to_string();
+    let values = [
+        ("RUSTAGENT_ENDPOINT_PROFILE", profile.as_str().to_string()),
+        ("OPENAI_BASE_URL", profile.base_url().to_string()),
+        ("OPENAI_API_KEY", profile.api_key().to_string()),
+        ("OPENAI_MODEL", model.to_string()),
+        (profile.model_env_key(), model.to_string()),
+        (profile.think_env_key(), think_value),
+    ];
+    let mut set = HashSet::new();
+    for (key, _) in &values {
+        set.insert((*key).to_string());
+    }
+    write_env_values(&path, &values, &set)?;
+    Ok(path)
+}
+
+/// Reads the saved model for a profile from the user config file.
+pub fn saved_model_for(profile: EndpointProfile) -> Option<String> {
+    let path = global_config_path()?;
+    let env = parse_env_file(&std::fs::read_to_string(path).ok()?);
+    env.get(profile.model_env_key())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Reads the saved thinking state for a profile. `None` means auto.
+pub fn saved_think_for(profile: EndpointProfile) -> Option<String> {
+    let path = global_config_path()?;
+    let env = parse_env_file(&std::fs::read_to_string(path).ok()?);
+    let value = env.get(profile.think_env_key())?;
+    parse_ollama_think(Some(value)).ok().flatten()
+}
+
+/// Persists only the thinking state for a profile, keeping its model/endpoint.
+pub fn persist_think(profile: EndpointProfile, think: Option<&str>) -> Result<PathBuf> {
+    let path = global_config_path()
+        .ok_or_else(|| anyhow!("Could not determine the user config directory."))?;
+    let value = think
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("auto")
+        .to_string();
+    let values = [(profile.think_env_key(), value)];
+    let replace: HashSet<String> = [profile.think_env_key().to_string()].into_iter().collect();
+    write_env_values(&path, &values, &replace)?;
+    Ok(path)
+}
+
 /// Rewrites `path` so that the `OPENAI_MODEL=` line reflects `model`, preserving
 /// every other line. Creates the file if it does not exist.
+#[allow(dead_code)]
 fn write_model_default(path: &Path, model: &str) -> Result<()> {
+    let values = [("OPENAI_MODEL", model.to_string())];
+    let replace: HashSet<String> = [("OPENAI_MODEL").to_string()].into_iter().collect();
+    write_env_values(path, &values, &replace)
+}
+
+/// Rewrites `path` so that each key in `values` reflects its new value,
+/// preserving every unrelated line. Creates the file if it does not exist.
+fn write_env_values(
+    path: &Path,
+    values: &[(&str, String)],
+    replace: &HashSet<String>,
+) -> Result<()> {
     let contents = std::fs::read_to_string(path).unwrap_or_default();
-    let target = format!("OPENAI_MODEL={model}");
     let mut output = String::new();
-    let mut replaced = false;
+    let mut seen: HashSet<String> = HashSet::new();
     for line in contents.lines() {
-        if line.starts_with("OPENAI_MODEL=") {
-            output.push_str(&target);
-            output.push('\n');
-            replaced = true;
-        } else {
-            output.push_str(line);
-            output.push('\n');
+        let key = line.split_once('=').map(|(key, _)| key.trim()).unwrap_or("");
+        if replace.contains(key) {
+            if let Some((_, value)) = values.iter().find(|(candidate, _)| *candidate == key) {
+                output.push_str(&format!("{key}={value}\n"));
+                seen.insert(key.to_string());
+                continue;
+            }
         }
-    }
-    if !replaced {
-        if !contents.is_empty() && !contents.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str(&target);
+        output.push_str(line);
         output.push('\n');
+    }
+    for (key, value) in values {
+        if !seen.contains(*key) {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&format!("{key}={value}\n"));
+        }
     }
     std::fs::write(path, &output)
         .map_err(|error| anyhow!("Could not write {}: {error}", path.display()))?;
-    // Keep the config readable only by the owner, like the initial file.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -287,14 +453,34 @@ pub fn load() -> Result<Config> {
         }
     }
 
+    let configured_endpoint = make_endpoint(
+        env.get("OPENAI_BASE_URL")
+            .map(String::as_str)
+            .unwrap_or("https://api.openai.com/v1"),
+    )?;
+
+    let endpoint_profile = match env.get("RUSTAGENT_ENDPOINT_PROFILE") {
+        Some(raw) => EndpointProfile::parse(raw)?,
+        None => EndpointProfile::from_endpoint(&configured_endpoint),
+    };
+    // A named profile owns its endpoint. This keeps `/endpoint` switches
+    // consistent even if an older OPENAI_BASE_URL remains in the config file.
+    let endpoint = if env.contains_key("RUSTAGENT_ENDPOINT_PROFILE") {
+        make_endpoint(endpoint_profile.base_url())?
+    } else {
+        configured_endpoint
+    };
+
     let model = env
-        .get("OPENAI_MODEL")
+        .get(endpoint_profile.model_env_key())
+        .or_else(|| env.get("OPENAI_MODEL"))
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
     let Some(model) = model else {
         bail!(
-            "Set OPENAI_MODEL to the model identifier available on your endpoint \
-             (environment, project .env, or ~/.config/rustagent/.env)."
+            "Set OPENAI_MODEL or {} to the model identifier available on your endpoint \
+             (environment, project .env, or ~/.config/rustagent/.env).",
+            endpoint_profile.model_env_key()
         );
     };
 
@@ -304,12 +490,6 @@ pub fn load() -> Result<Config> {
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "workspace".to_string());
-
-    let endpoint = make_endpoint(
-        env.get("OPENAI_BASE_URL")
-            .map(String::as_str)
-            .unwrap_or("https://api.openai.com/v1"),
-    )?;
 
     let base_window = positive_integer(
         env.get("OPENAI_CONTEXT_WINDOW"),
@@ -328,6 +508,7 @@ pub fn load() -> Result<Config> {
 
     Ok(Config {
         endpoint,
+        endpoint_profile,
         api_key: env
             .get("OPENAI_API_KEY")
             .map(|value| value.trim().to_string())
@@ -347,7 +528,19 @@ pub fn load() -> Result<Config> {
             "OPENAI_NUM_PREDICT",
             crate::openai::DEFAULT_NUM_PREDICT,
         )?,
-        ollama_think: parse_ollama_think(env.get("OPENAI_OLLAMA_THINK"))?,
+        ollama_think: match endpoint_profile {
+            EndpointProfile::Unsloth => {
+                let saved = env.get(EndpointProfile::Unsloth.think_env_key());
+                parse_ollama_think(saved)?
+            }
+            EndpointProfile::Ollama => {
+                let think_value = env
+                    .get(EndpointProfile::Ollama.think_env_key())
+                    .cloned()
+                    .unwrap_or_else(|| "low".to_string());
+                parse_ollama_think(Some(&think_value))?
+            }
+        },
         input_modalities: parse_input_modalities(env.get("OPENAI_INPUT"))?,
         terminal_mode: PermissionMode::parse(
             env.get("TERMINAL_MODE").map(String::as_str),

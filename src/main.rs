@@ -18,6 +18,7 @@ use anyhow::Result;
 use std::io::IsTerminal;
 
 use agent::Agent;
+use config::EndpointProfile;
 use footer::Footer;
 use input::Input;
 use openai::ModelEntry;
@@ -90,7 +91,7 @@ async fn run() -> Result<()> {
     // know its declared state immediately (local Ollama only).
     let mut context_notice = None;
     let mut input_notice = None;
-    if agent.is_local_endpoint() {
+    if agent.is_local_endpoint() && agent.config.endpoint_profile == EndpointProfile::Ollama {
         agent.client.think_info_for(&agent.config.model).await;
         context_notice = agent.apply_effective_context_window().await;
         input_notice = agent.apply_input_modalities().await;
@@ -228,9 +229,30 @@ async fn next_event(
 }
 
 fn cycle_think(agent: &mut Agent, footer: &Footer) {
+    if agent.config.endpoint_profile == EndpointProfile::Unsloth {
+        // Unsloth takes enable_thinking/reasoning_effort on the OpenAI path.
+        // Cycle auto -> off -> on -> auto so the load-time default stays reachable.
+        let next = match agent.config.ollama_think.as_deref() {
+            None => Some("false".to_string()),
+            Some("false") => Some("true".to_string()),
+            Some("true") => None,
+            Some(_) => Some("false".to_string()),
+        };
+        agent.config.ollama_think = next.clone();
+        agent.client.ollama_think = next.clone();
+        if let Err(error) = config::persist_think(EndpointProfile::Unsloth, next.as_deref()) {
+            ui::print_error(&format!("· could not save thinking mode: {error}"));
+        }
+        agent.set_activity(footer, "Ready", agent.last_rate);
+        ui::print_info(&ui::warning(&format!(
+            "· Thinking: {} · applies to the next request.",
+            agent.think_label_string()
+        )));
+        return;
+    }
     if !agent.is_local_endpoint() {
         ui::print_info(&ui::warning(
-            "· Ctrl+T only controls thinking with a local Ollama endpoint.",
+            "· Ctrl+T only controls thinking with a local Ollama or Unsloth endpoint.",
         ));
         return;
     }
@@ -352,7 +374,27 @@ async fn handle_input(
             println!();
             return false;
         }
+        "/endpoint" => {
+            handle_endpoint(agent, footer, None, stdin, session).await;
+            println!();
+            return false;
+        }
+        "/think" => {
+            handle_think(agent, footer, None);
+            println!();
+            return false;
+        }
         _ => {}
+    }
+    if let Some(selection) = input.strip_prefix("/think ") {
+        handle_think(agent, footer, Some(selection.trim()));
+        println!();
+        return false;
+    }
+    if let Some(selection) = input.strip_prefix("/endpoint ") {
+        handle_endpoint(agent, footer, Some(selection.trim()), stdin, session).await;
+        println!();
+        return false;
     }
     if let Some(selection) = input.strip_prefix("/model ") {
         handle_model(agent, footer, Some(selection.trim()), stdin).await;
@@ -375,6 +417,179 @@ async fn handle_input(
             false
         }
     }
+}
+
+fn handle_think(agent: &mut Agent, footer: &Footer, selection: Option<&str>) {
+    let profile = agent.config.endpoint_profile;
+    let Some(raw) = selection else {
+        ui::print_info(&format!(
+            "Thinking: {} · use /think <auto|off|on> or Ctrl+T.",
+            agent.think_label_string()
+        ));
+        return;
+    };
+    let normalized = raw.trim().to_lowercase();
+    let think = match normalized.as_str() {
+        "auto" => None,
+        "off" | "false" | "no" => Some("false".to_string()),
+        "on" | "true" | "yes" => Some("true".to_string()),
+        level if profile == EndpointProfile::Ollama
+            && matches!(level, "low" | "medium" | "high" | "xhigh" | "max") =>
+        {
+            Some(level.to_string())
+        }
+        _ => {
+            ui::print_error("Use /think <auto|off|on>.");
+            return;
+        }
+    };
+    agent.config.ollama_think = think.clone();
+    agent.client.ollama_think = think.clone();
+    if let Err(error) = config::persist_think(profile, think.as_deref()) {
+        ui::print_error(&format!("· could not save thinking mode: {error}"));
+    }
+    agent.set_activity(footer, "Ready", agent.last_rate);
+    ui::print_info(&ui::warning(&format!(
+        "· Thinking: {} · applies to the next request.",
+        agent.think_label_string()
+    )));
+}
+
+async fn select_endpoint_interactive(
+    agent: &mut Agent,
+    footer: &Footer,
+    stdin: &mut Input,
+) -> Option<EndpointProfile> {
+    let profiles = [EndpointProfile::Ollama, EndpointProfile::Unsloth];
+    let current_index = profiles
+        .iter()
+        .position(|profile| *profile == agent.config.endpoint_profile)
+        .unwrap_or(0);
+    let mut selected = current_index;
+    let len = profiles.len();
+    agent.set_activity(footer, "Select endpoint", agent.last_rate);
+    let mut transcript = Some(query_cursor(stdin).await);
+    loop {
+        let columns = ui::terminal_columns();
+        let labels: Vec<String> = profiles
+            .iter()
+            .map(|profile| {
+                let model = if *profile == agent.config.endpoint_profile {
+                    agent.config.model.clone()
+                } else {
+                    config::saved_model_for(*profile)
+                        .unwrap_or_else(|| profile.default_model().to_string())
+                };
+                format!("{:<8} {}  · model: {}", profile.as_str(), profile.base_url(), model)
+            })
+            .collect();
+        let panel = ui::endpoint_panel(&labels, current_index, selected, columns);
+        let status = agent.footer_status("Select endpoint", agent.last_rate);
+        footer.render_selector(&status, &panel, transcript.take().flatten());
+        let Some(byte) = stdin.read_byte().await else {
+            return None;
+        };
+        match byte {
+            0x1b => {
+                if stdin.has_more_in_chunk() {
+                    let b1 = stdin.read_byte().await;
+                    if matches!(b1, Some(b'[')) && stdin.has_more_in_chunk() {
+                        match stdin.read_byte().await {
+                            Some(b'A') => selected = (selected + len - 1) % len,
+                            Some(b'B') => selected = (selected + 1) % len,
+                            _ => {}
+                        }
+                    }
+                } else {
+                    return None;
+                }
+            }
+            b'\r' | b'\n' => return Some(profiles[selected]),
+            _ => {}
+        }
+    }
+}
+
+async fn handle_endpoint(
+    agent: &mut Agent,
+    footer: &Footer,
+    selection: Option<&str>,
+    stdin: &mut Input,
+    session: &mut Session,
+) {
+    let current = agent.config.endpoint_profile;
+    if selection.is_none() {
+        let Some(profile) = select_endpoint_interactive(agent, footer, stdin).await else {
+            return;
+        };
+        if profile == current {
+            ui::print_info(&format!("Endpoint {} is already selected.", profile.as_str()));
+            return;
+        }
+        Box::pin(handle_endpoint(
+            agent,
+            footer,
+            Some(profile.as_str()),
+            stdin,
+            session,
+        ))
+        .await;
+        return;
+    }
+
+    let raw = selection.unwrap_or("");
+    let profile = match raw.parse::<usize>() {
+        Ok(1) => EndpointProfile::Ollama,
+        Ok(2) => EndpointProfile::Unsloth,
+        Ok(_) => {
+            ui::print_error("Endpoint number must be 1 (ollama) or 2 (unsloth).");
+            return;
+        }
+        Err(_) => match EndpointProfile::parse(raw) {
+            Ok(profile) => profile,
+            Err(error) => {
+                ui::print_error(&error.to_string());
+                return;
+            }
+        },
+    };
+
+    if profile == current {
+        ui::print_info(&format!("Endpoint {} is already selected.", profile.as_str()));
+        return;
+    }
+
+    // Remember where we came from so switching back restores that profile's model/think.
+    if let Err(error) = config::persist_endpoint(
+        current,
+        &agent.config.model,
+        agent.config.ollama_think.as_deref(),
+    ) {
+        ui::print_error(&format!("· could not save current endpoint: {error}"));
+    }
+    let model = config::saved_model_for(profile)
+        .unwrap_or_else(|| profile.default_model().to_string());
+    let think = config::saved_think_for(profile).or_else(|| profile.default_think());
+    agent.switch_endpoint(profile, &model, think.clone());
+    if let Err(error) = config::persist_endpoint(profile, &model, think.as_deref()) {
+        ui::print_error(&format!("· could not save endpoint profile: {error}"));
+    }
+    session.note_agent_state(agent.selected_mode(), agent.config.ollama_think.clone());
+    println!(
+        "{}",
+        ui::success_bold(&format!(
+            "Endpoint switched to {} ({}).",
+            profile.as_str(),
+            profile.base_url()
+        ))
+    );
+    ui::print_banner(
+        &agent.config,
+        agent.estimated_tokens(),
+        agent.skills.len(),
+        agent.mcp.tool_count(),
+    );
+    handle_model(agent, footer, None, stdin).await;
 }
 
 async fn handle_model(
@@ -675,7 +890,11 @@ async fn apply_model_switch(agent: &mut Agent, footer: &Footer, entry: &ModelEnt
             );
             // Look up the model's reasoning support right away so the user
             // sees which think states are actually valid from now on.
-            let think = agent.client.think_info_for(&entry.id).await;
+            let think = if agent.config.endpoint_profile == EndpointProfile::Ollama {
+                agent.client.think_info_for(&entry.id).await
+            } else {
+                None
+            };
             let think_note = match think {
                 Some(info) if !info.has_thinking => Some(
                     "· thinking is not supported by this model (requests never send `think`.)"
@@ -709,7 +928,11 @@ async fn apply_model_switch(agent: &mut Agent, footer: &Footer, entry: &ModelEnt
             if let Some(note) = agent.apply_input_modalities().await {
                 println!("{}", ui::muted(&note));
             }
-            match config::persist_model_default(&entry.id) {
+            match config::persist_endpoint(
+                agent.config.endpoint_profile,
+                &entry.id,
+                agent.config.ollama_think.as_deref(),
+            ) {
                 Ok(path) => println!(
                     "{}",
                     ui::muted(&format!("· saved as default in {}", path.display()))

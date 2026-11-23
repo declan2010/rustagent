@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use crate::config::Config;
+use crate::config::{Config, EndpointProfile};
 use crate::types::{Completion, FunctionCall, Message, ToolCall, Usage};
 
 const MAX_TOOL_ARGUMENT_CHARS: usize = 1024 * 1024;
@@ -907,11 +907,19 @@ async fn read_prefix(response: reqwest::Response, max_bytes: usize) -> String {
     text
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatalogSource {
+    OpenAi,
+    Unsloth,
+}
+
 pub struct Client {
     pub endpoint: String,
     pub api_key: Option<String>,
     pub model: String,
     pub ollama_think: Option<String>,
+    endpoint_profile: EndpointProfile,
+    catalog_source: CatalogSource,
     /// Context window used to set Ollama's `num_ctx` on the native `/api/chat`
     /// path so long conversations do not get truncated to Ollama's small default.
     pub context_window: u64,
@@ -950,6 +958,11 @@ impl Client {
             api_key: config.api_key.clone(),
             model: config.model.clone(),
             ollama_think: config.ollama_think.clone(),
+            endpoint_profile: config.endpoint_profile,
+            catalog_source: match config.endpoint_profile {
+                EndpointProfile::Ollama => CatalogSource::OpenAi,
+                EndpointProfile::Unsloth => CatalogSource::Unsloth,
+            },
             context_window: config.context_window,
             recovery_seconds: config.recovery_seconds,
             num_predict: config.num_predict,
@@ -961,6 +974,35 @@ impl Client {
         })
     }
 
+    /// Rebinds the client to a different endpoint profile without dropping the
+    /// shared HTTP pool. Model capability caches are endpoint-specific, so they
+    /// are cleared on every switch.
+    pub fn rebind(&mut self, config: &Config) {
+        self.endpoint = config.endpoint.clone();
+        self.api_key = config.api_key.clone();
+        self.model = config.model.clone();
+        self.ollama_think = config.ollama_think.clone();
+        self.endpoint_profile = config.endpoint_profile;
+        self.catalog_source = match config.endpoint_profile {
+            EndpointProfile::Ollama => CatalogSource::OpenAi,
+            EndpointProfile::Unsloth => CatalogSource::Unsloth,
+        };
+        self.context_window = config.context_window;
+        self.num_predict = config.num_predict;
+        if let Ok(mut disabled) = self.thinking_disabled.lock() {
+            disabled.clear();
+        }
+        if let Ok(mut cache) = self.think_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut failed) = self.show_failed.lock() {
+            failed.clear();
+        }
+        if let Ok(mut warned) = self.level_warned.lock() {
+            warned.clear();
+        }
+    }
+
     pub async fn complete(
         &self,
         messages: &[Message],
@@ -969,10 +1011,16 @@ impl Client {
         on_reasoning: &mut dyn FnMut(&str),
         on_tool_call: &mut dyn FnMut(&str),
     ) -> Result<Completion> {
-        let native_target = self
-            .ollama_think
-            .as_ref()
-            .and_then(|_| ollama_chat_url(&self.endpoint));
+        // Only Ollama's native /api/chat accepts the `think` option. Unsloth
+        // speaks OpenAI-compatible /v1/chat/completions and carries reasoning
+        // controls as `enable_thinking` / `reasoning_effort`.
+        let native_target = if self.endpoint_profile == EndpointProfile::Ollama {
+            self.ollama_think
+                .as_ref()
+                .and_then(|_| ollama_chat_url(&self.endpoint))
+        } else {
+            None
+        };
         let unique_storage;
         let unique: &[Message] = if has_duplicate_tool_call_ids(messages) {
             unique_storage = unique_tool_call_ids(messages);
@@ -990,7 +1038,38 @@ impl Client {
             "messages": body_messages,
             "stream": true
         });
+        // Honor the same generation cap on the OpenAI-compatible path that the
+        // native Ollama path already honors. Unsloth otherwise inherits
+        // llama.cpp's unlimited default and a long answer can look "stuck".
+        if self.num_predict > 0 {
+            body["max_tokens"] = json!(self.num_predict);
+        }
+        if self.endpoint_profile == EndpointProfile::Unsloth {
+            if let Some(think) = &self.ollama_think {
+                match think.as_str() {
+                    "false" => {
+                        body["enable_thinking"] = json!(false);
+                    }
+                    "true" => {
+                        body["enable_thinking"] = json!(true);
+                    }
+                    "none" => {
+                        body["enable_thinking"] = json!(false);
+                        body["reasoning_effort"] = json!("none");
+                    }
+                    level => {
+                        // Unsloth's effort values: minimal/low/medium/high/max/xhigh
+                        body["enable_thinking"] = json!(true);
+                        body["reasoning_effort"] = json!(level);
+                    }
+                }
+            }
+        }
         if let Some(think) = &self.ollama_think {
+            if self.endpoint_profile == EndpointProfile::Unsloth {
+                // Already sent as enable_thinking/reasoning_effort above.
+                let _ = think;
+            } else {
             // A previous attempt provably showed this model cannot think;
             // do not repeat the rejected option on every request.
             let disabled = self
@@ -1021,6 +1100,7 @@ impl Client {
                         self.warn_unmapped_level(think).await;
                     }
                 }
+            }
             }
         }
         if let Some(tools) = tools {
@@ -1233,36 +1313,110 @@ impl Client {
     }
 
     pub async fn list_models(&self) -> Result<Vec<ModelEntry>> {
-        let url = models_endpoint(&self.endpoint)
-            .ok_or_else(|| anyhow!("Cannot derive the model catalog URL from this endpoint."))?;
-        let mut request = self
-            .http
-            .get(url)
-            .timeout(Duration::from_secs(15))
-            .header(reqwest::header::ACCEPT, "application/json");
-        if let Some(api_key) = &self.api_key {
-            request = request.bearer_auth(api_key);
-        }
-        let response = request.send().await?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let suffix = if status == reqwest::StatusCode::NOT_FOUND
-                || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
-            {
-                " (this server does not expose a model catalog)"
-            } else {
-                ""
-            };
-            bail!("Could not list models: HTTP {status}{suffix}.");
-        }
-        let payload: Value = response.json().await?;
-        let data = payload
-            .get("data")
-            .and_then(Value::as_array)
-            .ok_or_else(|| anyhow!("The model catalog must contain a data array."))?;
+        let unsloth = self.catalog_source == CatalogSource::Unsloth;
+        let (entries, unsloth) = if unsloth {
+            let root = ollama_base_url(&self.endpoint);
+            if root.is_empty() {
+                bail!("Cannot derive the Unsloth catalog URL from this endpoint.");
+            }
+            // /v1/models contains only the models actually downloaded on this
+            // server. /api/models/list is the broader downloadable catalog and
+            // would make /model offer dozens of models that are not installed.
+            let downloaded_url = format!("{root}/v1/models");
+            let mut downloaded_request = self
+                .http
+                .get(&downloaded_url)
+                .timeout(Duration::from_secs(15))
+                .header(reqwest::header::ACCEPT, "application/json");
+            if let Some(api_key) = &self.api_key {
+                downloaded_request = downloaded_request.bearer_auth(api_key);
+            }
+            let downloaded_response = downloaded_request.send().await?;
+            if !downloaded_response.status().is_success() {
+                let status = downloaded_response.status();
+                bail!("Could not list downloaded models: HTTP {status}.");
+            }
+            let downloaded_payload: Value = downloaded_response.json().await?;
+            let catalog_url = format!("{root}/api/models/list");
+            let mut catalog_request = self
+                .http
+                .get(&catalog_url)
+                .timeout(Duration::from_secs(15))
+                .header(reqwest::header::ACCEPT, "application/json");
+            if let Some(api_key) = &self.api_key {
+                catalog_request = catalog_request.bearer_auth(api_key);
+            }
+            let catalog_response = catalog_request.send().await?;
+            if !catalog_response.status().is_success() {
+                let status = catalog_response.status();
+                bail!("Could not list models: HTTP {status}.");
+            }
+            let catalog_payload: Value = catalog_response.json().await?;
+            let catalog = catalog_payload
+                .get("models")
+                .and_then(Value::as_array)
+                .ok_or_else(|| anyhow!("The Unsloth catalog must contain a models array."))?;
+            // Map catalog metadata (vision support) by model name, because the
+            // downloaded /v1 id is a repo id while the catalog id is a path.
+            let catalog_vision: HashMap<String, bool> = catalog
+                .iter()
+                .filter_map(|entry| {
+                    let name = entry.get("name").and_then(Value::as_str)?;
+                    let vision = entry
+                        .get("is_vision")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    Some((name.to_string(), vision))
+                })
+                .collect();
+            let mut downloaded_entries = downloaded_payload
+                .get("data")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for entry in &mut downloaded_entries {
+                if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                    let name = id.rsplit('/').next().unwrap_or(id);
+                    if let Some(vision) = catalog_vision.get(name) {
+                        entry["is_vision"] = json!(*vision);
+                    }
+                }
+            }
+            (downloaded_entries, true)
+        } else {
+            let url = models_endpoint(&self.endpoint)
+                .ok_or_else(|| anyhow!("Cannot derive the model catalog URL from this endpoint."))?;
+            let mut request = self
+                .http
+                .get(url)
+                .timeout(Duration::from_secs(15))
+                .header(reqwest::header::ACCEPT, "application/json");
+            if let Some(api_key) = &self.api_key {
+                request = request.bearer_auth(api_key);
+            }
+            let response = request.send().await?;
+            if !response.status().is_success() {
+                let status = response.status();
+                let suffix = if status == reqwest::StatusCode::NOT_FOUND
+                    || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                {
+                    " (this server does not expose a model catalog)"
+                } else {
+                    ""
+                };
+                bail!("Could not list models: HTTP {status}{suffix}.");
+            }
+            let payload: Value = response.json().await?;
+            let entries = payload
+                .get("data")
+                .and_then(Value::as_array)
+                .ok_or_else(|| anyhow!("The model catalog must contain a data array."))?
+                .clone();
+            (entries, false)
+        };
         let mut seen = HashSet::new();
         let mut models = Vec::new();
-        for entry in data {
+        for entry in entries {
             let Some(id) = entry.get("id").and_then(Value::as_str) else {
                 continue;
             };
@@ -1276,26 +1430,43 @@ impl Client {
             let context_window = entry
                 .get("context_window")
                 .and_then(Value::as_u64)
-                .or_else(|| entry.get("context_length").and_then(Value::as_u64));
-            let input_modalities = entry
-                .get("input_modalities")
-                .and_then(Value::as_array)
-                .or_else(|| {
-                    entry
-                        .get("architecture")
-                        .and_then(|architecture| architecture.get("input_modalities"))
-                        .and_then(Value::as_array)
-                })
-                .map(|array| {
-                    array
-                        .iter()
-                        .filter_map(|item| item.as_str().map(|text| text.to_string()))
-                        .collect::<Vec<_>>()
-                });
-            let supports_tools = entry
-                .get("capabilities")
-                .and_then(|capabilities| capabilities.get("tools"))
-                .and_then(Value::as_bool);
+                .or_else(|| entry.get("context_length").and_then(Value::as_u64))
+                .or_else(|| entry.get("max_position_embeddings").and_then(Value::as_u64));
+            let input_modalities = if unsloth {
+                let vision = entry
+                    .get("is_vision")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if vision {
+                    Some(vec!["text".to_string(), "image".to_string()])
+                } else {
+                    Some(vec!["text".to_string()])
+                }
+            } else {
+                entry
+                    .get("input_modalities")
+                    .and_then(Value::as_array)
+                    .or_else(|| {
+                        entry
+                            .get("architecture")
+                            .and_then(|architecture| architecture.get("input_modalities"))
+                            .and_then(Value::as_array)
+                    })
+                    .map(|array| {
+                        array
+                            .iter()
+                            .filter_map(|item| item.as_str().map(|text| text.to_string()))
+                            .collect::<Vec<_>>()
+                    })
+            };
+            let supports_tools = if unsloth {
+                None
+            } else {
+                entry
+                    .get("capabilities")
+                    .and_then(|capabilities| capabilities.get("tools"))
+                    .and_then(Value::as_bool)
+            };
             models.push(ModelEntry {
                 id: id.to_string(),
                 context_window,
@@ -2054,6 +2225,7 @@ mod tests {
 
         let config = Config {
             endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::Ollama,
             api_key: None,
             model: "test-model".to_string(),
             context_window: 32768,
@@ -2093,6 +2265,89 @@ mod tests {
             body.contains("\"num_ctx\":65536"),
             "expected the loaded runner's window, got: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn unsloth_think_maps_to_openai_compatible_controls() {
+        use crate::config::PermissionMode;
+        use std::path::PathBuf;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let address = listener.local_addr().expect("mock address");
+        let bodies = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let server_bodies = std::sync::Arc::clone(&bodies);
+        let server = tokio::spawn(async move {
+            const BODY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+            loop {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let server_bodies = std::sync::Arc::clone(&server_bodies);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 16 * 1024];
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..count]).to_string();
+                    server_bodies.lock().await.push(
+                        request
+                            .split("\r\n\r\n")
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        BODY.len(),
+                        BODY
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let config = Config {
+            endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::Unsloth,
+            api_key: None,
+            model: "test-model".to_string(),
+            context_window: 32768,
+            timeout_ms: 5_000,
+            max_rounds: 32,
+            recovery_seconds: 240,
+            num_predict: 0,
+            config_files: String::new(),
+            ollama_think: Some("false".to_string()),
+            input_modalities: vec!["text".to_string()],
+            terminal_mode: PermissionMode::Off,
+            skills_mode: PermissionMode::Off,
+            mcp_mode: PermissionMode::Off,
+            root: PathBuf::from("."),
+            workspace_name: "test".to_string(),
+        };
+        let client = Client::new(&config).expect("client");
+        let mut text = String::new();
+        let mut on_text = |chunk: &str| text.push_str(chunk);
+        let mut on_reasoning = |_chunk: &str| {};
+        let mut on_tool_call = |_name: &str| {};
+        client
+            .complete(
+                &[Message::user("hi")],
+                None,
+                &mut on_text,
+                &mut on_reasoning,
+                &mut on_tool_call,
+            )
+            .await
+            .expect("completion");
+        let _ = server.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let body = bodies.lock().await.join("\n");
+        assert!(
+            body.contains("\"enable_thinking\":false"),
+            "expected enable_thinking=false, got: {body}"
+        );
+        assert!(!body.contains("\"think\""), "native think leaked: {body}");
     }
 
     #[tokio::test]
@@ -2157,6 +2412,7 @@ mod tests {
 
         let config = Config {
             endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::Ollama,
             api_key: None,
             model: "test-model".to_string(),
             context_window: 32768,
@@ -2269,6 +2525,7 @@ mod tests {
 
         let config = Config {
             endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::Ollama,
             api_key: None,
             model: "test-model".to_string(),
             context_window: 8192,
@@ -2387,6 +2644,7 @@ mod tests {
 
         let config = Config {
             endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::Ollama,
             api_key: None,
             model: "test-model".to_string(),
             context_window: 8192,
@@ -2505,6 +2763,7 @@ mod tests {
         // ollama_think is set, so the request goes to the native /api/chat path.
         let config = Config {
             endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::Ollama,
             api_key: None,
             model: "ministral-3:14b".to_string(),
             context_window: 8192,
@@ -2723,6 +2982,7 @@ mod tests {
 
         let config = Config {
             endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::Ollama,
             api_key: None,
             model: "qwen-nothink".to_string(),
             context_window: 8192,
@@ -2897,6 +3157,7 @@ mod tests {
 
         let config = Config {
             endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::Ollama,
             api_key: None,
             model: "qwen3:0.6b".to_string(),
             context_window: 8192,
@@ -2972,6 +3233,7 @@ mod tests {
 
         let config = Config {
             endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::Ollama,
             api_key: None,
             model: "qwen3:0.6b".to_string(),
             context_window: 8192,
@@ -3042,6 +3304,7 @@ mod context_show_tests {
 
         let config = Config {
             endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::Ollama,
             api_key: None,
             model: "qwen3.5:9b".to_string(),
             context_window: 8192,
