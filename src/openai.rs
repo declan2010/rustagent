@@ -1191,6 +1191,64 @@ impl Client {
         }
     }
 
+    /// Descarga un modelo del pool de runners de Ollama local. Solo tiene
+    /// sentido para el perfil Ollama: los otros endpoints no corren modelos
+    /// en memoria local. Devuelve Ok(true) si se descargó, Ok(false) si no
+    /// correspondía (modelo chico <1 GB o ausente: se dejan residentes,
+    /// la latencia de recarga vale más que la RAM de un runner chico).
+    pub async fn unload_ollama_model(&self, model: &str) -> Result<bool> {
+        if self.endpoint_profile != EndpointProfile::Ollama {
+            return Ok(false);
+        }
+        let base = ollama_base_url(&self.endpoint);
+        if base.is_empty() {
+            return Ok(false);
+        }
+        // /api/ps reporta los runners residentes con su working set (`Size`).
+        // Si no podemos leerlo, se intenta el unload igual que siempre.
+        // Modelos chicos (<1 GB) quedan residentes por diseño: el usuario
+        // corre junto un modelo rápido (MTP/draft) con el grande, que
+        // no debe perderse en cada /model switch.
+        let ps_url = format!("{base}/api/ps");
+        let loaded_size = match self.http.get(&ps_url).send().await {
+            Ok(response) if response.status().is_success() => {
+                let value: Value = response.json().await.unwrap_or(Value::Null);
+                value.as_array().and_then(|models| {
+                    models
+                        .iter()
+                        .find(|m| {
+                            let name = m.get("name").and_then(Value::as_str);
+                            let name_upper = m.get("Name").and_then(Value::as_str);
+                            name == Some(model) || name_upper == Some(model)
+                        })
+                        .and_then(|m| m.get("size").and_then(Value::as_u64))
+                })
+            }
+            _ => None,
+        };
+        const SMALL_MODEL_LIMIT: u64 = 1_000_000_000; // 1 GB
+        if let Some(size) = loaded_size {
+            if size < SMALL_MODEL_LIMIT {
+                return Ok(false);
+            }
+        }
+        let url = format!("{base}/api/generate");
+        let body = serde_json::json!({ "model": model, "keep_alive": 0 });
+        let mut request = self.http.post(&url).json(&body);
+        if let Some(api_key) = &self.api_key {
+            request = request.bearer_auth(api_key);
+        }
+        let response = request.send().await.map_err(|error| {
+            anyhow!("Could not reach Ollama to unload {model}: {error}")
+        })?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = read_prefix(response, 1024).await;
+            bail!("Ollama unload returned HTTP {status}: {text}");
+        }
+        Ok(true)
+    }
+
     pub async fn complete(
         &self,
         messages: &[Message],

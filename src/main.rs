@@ -250,6 +250,27 @@ fn cycle_think(agent: &mut Agent, footer: &Footer) {
         )));
         return;
     }
+    if agent.config.endpoint_profile == EndpointProfile::OpenRouter {
+        // OpenRouter maps the level to `reasoning.effort` (off -> enabled:false).
+        let next = match agent.config.ollama_think.as_deref() {
+            None => Some("low".to_string()),
+            Some("low") => Some("medium".to_string()),
+            Some("medium") => Some("high".to_string()),
+            Some("high") => Some("false".to_string()),
+            Some(_) => None,
+        };
+        agent.config.ollama_think = next.clone();
+        agent.client.ollama_think = next.clone();
+        if let Err(error) = config::persist_think(EndpointProfile::OpenRouter, next.as_deref()) {
+            ui::print_error(&format!("· could not save thinking mode: {error}"));
+        }
+        agent.set_activity(footer, "Ready", agent.last_rate);
+        ui::print_info(&ui::warning(&format!(
+            "· Thinking: {} · applies to the next request.",
+            agent.think_label_string()
+        )));
+        return;
+    }
     if !agent.is_local_endpoint() {
         ui::print_info(&ui::warning(
             "· Ctrl+T only controls thinking with a local Ollama or Unsloth endpoint.",
@@ -423,7 +444,7 @@ fn handle_think(agent: &mut Agent, footer: &Footer, selection: Option<&str>) {
     let profile = agent.config.endpoint_profile;
     let Some(raw) = selection else {
         ui::print_info(&format!(
-            "Thinking: {} · use /think <auto|off|on> or Ctrl+T.",
+            "Thinking: {} · use /think <auto|off|low|medium|high> or Ctrl+T.",
             agent.think_label_string()
         ));
         return;
@@ -433,13 +454,16 @@ fn handle_think(agent: &mut Agent, footer: &Footer, selection: Option<&str>) {
         "auto" => None,
         "off" | "false" | "no" => Some("false".to_string()),
         "on" | "true" | "yes" => Some("true".to_string()),
-        level if profile == EndpointProfile::Ollama
-            && matches!(level, "low" | "medium" | "high" | "xhigh" | "max") =>
+        level
+            if matches!(
+                profile,
+                EndpointProfile::Ollama | EndpointProfile::OpenRouter
+            ) && matches!(level, "low" | "medium" | "high" | "xhigh" | "max") =>
         {
             Some(level.to_string())
         }
         _ => {
-            ui::print_error("Use /think <auto|off|on>.");
+            ui::print_error("Use /think <auto|off|low|medium|high>.");
             return;
         }
     };
@@ -460,7 +484,13 @@ async fn select_endpoint_interactive(
     footer: &Footer,
     stdin: &mut Input,
 ) -> Option<EndpointProfile> {
-    let profiles = [EndpointProfile::Ollama, EndpointProfile::Unsloth];
+    let profiles = [
+        EndpointProfile::Ollama,
+        EndpointProfile::Unsloth,
+        EndpointProfile::OpenRouter,
+        EndpointProfile::Cloudflare,
+        EndpointProfile::OllamaCloud,
+    ];
     let current_index = profiles
         .iter()
         .position(|profile| *profile == agent.config.endpoint_profile)
@@ -480,7 +510,12 @@ async fn select_endpoint_interactive(
                     config::saved_model_for(*profile)
                         .unwrap_or_else(|| profile.default_model().to_string())
                 };
-                format!("{:<8} {}  · model: {}", profile.as_str(), profile.base_url(), model)
+                format!(
+                    "{:<8} {}  · model: {}",
+                    profile.as_str(),
+                    profile.base_url(),
+                    model
+                )
             })
             .collect();
         let panel = ui::endpoint_panel(&labels, current_index, selected, columns);
@@ -520,12 +555,25 @@ async fn handle_endpoint(
     let current = agent.config.endpoint_profile;
     if selection.is_none() {
         let Some(profile) = select_endpoint_interactive(agent, footer, stdin).await else {
+            // The selector only closes its panel when it reports a profile:
+            // restore the standard footer on Esc/EOF too.
+            agent.set_activity(footer, "Ready", agent.last_rate);
+            footer.clear_panel();
             return;
         };
         if profile == current {
-            ui::print_info(&format!("Endpoint {} is already selected.", profile.as_str()));
+            agent.set_activity(footer, "Ready", agent.last_rate);
+            footer.clear_panel();
+            ui::print_info(&format!(
+                "Endpoint {} is already selected.",
+                profile.as_str()
+            ));
             return;
         }
+        // The selector's panel belongs to this call: close it before the
+        // switch sequence prints, so its output renders in the standard
+        // footer layout even if the model selector never opens.
+        footer.clear_panel();
         Box::pin(handle_endpoint(
             agent,
             footer,
@@ -541,8 +589,13 @@ async fn handle_endpoint(
     let profile = match raw.parse::<usize>() {
         Ok(1) => EndpointProfile::Ollama,
         Ok(2) => EndpointProfile::Unsloth,
+        Ok(3) => EndpointProfile::OpenRouter,
+        Ok(4) => EndpointProfile::Cloudflare,
+        Ok(5) => EndpointProfile::OllamaCloud,
         Ok(_) => {
-            ui::print_error("Endpoint number must be 1 (ollama) or 2 (unsloth).");
+            ui::print_error(
+                "Endpoint number must be 1 (ollama), 2 (unsloth), 3 (openrouter), 4 (cloudflare) or 5 (ollama-cloud).",
+            );
             return;
         }
         Err(_) => match EndpointProfile::parse(raw) {
@@ -555,7 +608,10 @@ async fn handle_endpoint(
     };
 
     if profile == current {
-        ui::print_info(&format!("Endpoint {} is already selected.", profile.as_str()));
+        ui::print_info(&format!(
+            "Endpoint {} is already selected.",
+            profile.as_str()
+        ));
         return;
     }
 
@@ -567,8 +623,8 @@ async fn handle_endpoint(
     ) {
         ui::print_error(&format!("· could not save current endpoint: {error}"));
     }
-    let model = config::saved_model_for(profile)
-        .unwrap_or_else(|| profile.default_model().to_string());
+    let model =
+        config::saved_model_for(profile).unwrap_or_else(|| profile.default_model().to_string());
     let think = config::saved_think_for(profile).or_else(|| profile.default_think());
     agent.switch_endpoint(profile, &model, think.clone());
     if let Err(error) = config::persist_endpoint(profile, &model, think.as_deref()) {
@@ -881,6 +937,25 @@ async fn apply_model_switch(agent: &mut Agent, footer: &Footer, entry: &ModelEnt
     if entry.id == agent.client.model {
         ui::print_info(&format!("Model {} is already selected.", entry.id));
         return;
+    }
+    // Libera al modelo anterior antes de cargar el nuevo: Ollama mantiene
+    // residentes ambos runners si no se descarga explícitamente, y dos
+    // modelos grandes agotan la RAM (visto: qwen4 37 GB + ornith 22 GB en
+    // una máquina de 62 GB). El unload sólo aplica al perfil Ollama local.
+    let previous = agent.client.model.clone();
+    if previous != entry.id && agent.config.endpoint_profile == EndpointProfile::Ollama {
+        match agent.client.unload_ollama_model(&previous).await {
+            Ok(true) => ui::print_info(&ui::warning(&format!(
+                "Unloaded previous model {previous}."
+            ))),
+            // Ok(false): el modelo previo es chico (<1 GB) o no está
+            // cargado — se deja residente: el usuario corre modelos
+            // chicos junto al grande (MTP/draft) y no conviene evictarlos.
+            Ok(false) => {}
+            Err(error) => ui::print_info(&ui::warning(&format!(
+                "Could not unload {previous}: {error}"
+            ))),
+        }
     }
     match agent.switch_model(entry) {
         Ok((known_context, known_input)) => {
