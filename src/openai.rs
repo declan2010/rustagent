@@ -45,6 +45,17 @@ fn endpoint_recovery_delays(recovery_seconds: u64) -> Vec<u64> {
 /// duplicated. Shape/connect/429/5xx errors are always retryable.
 fn is_recoverable_endpoint_error(error: &anyhow::Error, emitted_deltas: usize) -> bool {
     let message = error.to_string();
+    // An exhausted daily/quota allowance never recovers inside the retry
+    // window. Cloudflare's 429 carries "daily free allocation ... neurons";
+    // OpenRouter's carries "quota_exceeded" / "free token allowance".
+    let lowered = message.to_lowercase();
+    if lowered.contains("daily free allocation")
+        || lowered.contains("quota_exceeded")
+        || lowered.contains("insufficient_quota")
+        || lowered.contains("free token allowance")
+    {
+        return false;
+    }
     if message.contains("[ENDPOINT_SHAPE]") {
         return true;
     }
@@ -301,6 +312,7 @@ pub struct StreamParser<'a> {
     saw_data_line: bool,
     bytes_read: usize,
     max_response_bytes: usize,
+    known_tools: Vec<String>,
 }
 
 impl<'a> StreamParser<'a> {
@@ -329,7 +341,14 @@ impl<'a> StreamParser<'a> {
             saw_data_line: false,
             bytes_read: 0,
             max_response_bytes: MAX_RESPONSE_BYTES,
+            known_tools: Vec::new(),
         }
+    }
+
+    /// Nombres de las tools anunciadas en la request. Se usan para recuperar
+    /// llamadas fusionadas (ver `finish`).
+    pub fn set_known_tools(&mut self, names: Vec<String>) {
+        self.known_tools = names;
     }
 
     pub fn finished(&self) -> bool {
@@ -846,6 +865,62 @@ impl<'a> StreamParser<'a> {
         } else {
             Some(Value::String(self.content))
         };
+        // Recuperación de llamadas fusionadas. Algunos modelos (qwen4 por
+        // ejemplo) emiten varias tool calls dentro de UN bloque:
+        // el nombre queda como la concatenación de los nombres reales
+        // ("read_file"+"list_directory"="read_filelist_directory") y los
+        // argumentos como objetos JSON pegados
+        // ('{"path":"README.md"}{"path":"test"}'). Eso siempre invalida el
+        // JSON y mata el turno tras los reintentos. El fix: detectar la
+        // forma, partir los objetos balanceados y decodificar el nombre
+        // concatenado contra las tools anunciadas, regenerando N llamadas
+        // válidas. Si no matchea, se conserva la llamada tal cual y el
+        // validador decide (con el preview crudo para diagnóstico).
+        if !self.known_tools.is_empty() {
+            let mut rebuilt: std::collections::BTreeMap<i64, ToolCall> =
+                std::collections::BTreeMap::new();
+            let mut next_index = self.tool_calls.keys().last().map_or(0, |k| k + 1);
+            for (idx, call) in std::mem::take(&mut self.tool_calls) {
+                let args_ok = serde_json::from_str::<Value>(&call.function.arguments)
+                    .ok()
+                    .map(|v| v.is_object())
+                    .unwrap_or(false);
+                if args_ok {
+                    rebuilt.insert(idx, call);
+                    continue;
+                }
+                let objects = split_balanced_objects(&call.function.arguments);
+                if objects.len() < 2 {
+                    rebuilt.insert(idx, call);
+                    continue;
+                }
+                if let Some(names) =
+                    split_concat_name(&call.function.name, &self.known_tools, objects.len())
+                {
+                    for (i, (name, obj)) in names.into_iter().zip(objects).enumerate() {
+                        rebuilt.insert(
+                            next_index,
+                            ToolCall {
+                                id: if call.id.is_empty() {
+                                    format!("call_repaired_{}_{}", idx, i)
+                                } else {
+                                    format!("{}_rep_{}", call.id, i)
+                                },
+                                kind: call.kind.clone(),
+                                function: FunctionCall {
+                                    name,
+                                    arguments: obj.to_string(),
+                                },
+                            },
+                        );
+                        next_index += 1;
+                    }
+                } else {
+                    rebuilt.insert(idx, call);
+                }
+            }
+            self.tool_calls = rebuilt;
+        }
         let mut message = Message::assistant(content, None);
         if !self.tool_calls.is_empty() {
             message.tool_calls = Some(self.tool_calls.into_values().collect());
@@ -870,9 +945,22 @@ impl<'a> StreamParser<'a> {
                     .map(|value| value.is_object())
                     .unwrap_or(false);
                 if !valid {
+                    // Preview crudo para diagnóstico: ver QUÉ quiso generar
+                    // el modelo (JSON truncado, lista gigante, etc.).
+                    let preview: String = call
+                        .function
+                        .arguments
+                        .chars()
+                        .take(240)
+                        .collect::<String>()
+                        .replace('\n', "\\n");
                     bail!(
                         "[INVALID_TOOL_CALL] Endpoint returned invalid arguments for tool {}.",
-                        call.function.name
+                        call.function.name.clone() + &format!(
+                            " Raw args ({} chars, preview): {}",
+                            call.function.arguments.len(),
+                            preview
+                        )
                     );
                 }
             }
@@ -883,6 +971,86 @@ impl<'a> StreamParser<'a> {
             finish_reason: self.finish_reason,
         })
     }
+}
+
+/// Extrae todos los objetos JSON de nivel superior de un string, ignorando
+/// todo lo que esté fuera de llaves balanceadas (texto suelto, punto final).
+/// Consciente de strings: las llaves dentro de comillas no cuentan.
+fn split_balanced_objects(s: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut depth: i32 = 0;
+    let mut start: Option<usize> = None;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else {
+                match c {
+                    '\\' => escaped = true,
+                    '"' => in_str = false,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let (Some(start), true) = (start.take(), depth == 0) {
+                        if let Ok(v) = serde_json::from_str::<Value>(&s[start..=i]) {
+                            if v.is_object() {
+                                out.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Decodifica un nombre concatenado: busca descomponer `full` en `need`
+/// nombres de tools anunciados, en orden. Devuelve la primera que matchea.
+fn split_concat_name(full: &str, known: &[String], need: usize) -> Option<Vec<String>> {
+    fn rec(
+        full: &str,
+        known: &[String],
+        pos: usize,
+        used: usize,
+        need: usize,
+        acc: &mut Vec<String>,
+    ) -> Option<Vec<String>> {
+        if used > need {
+            return None;
+        }
+        if pos == full.len() {
+            return (used == need).then(|| acc.clone());
+        }
+        for k in known {
+            if full[pos..].starts_with(k.as_str()) {
+                acc.push(k.clone());
+                let next = pos + k.len();
+                if let Some(r) = rec(full, known, next, used + 1, need, acc) {
+                    return Some(r);
+                }
+                acc.pop();
+            }
+        }
+        None
+    }
+    rec(full, known, 0, 0, need, &mut Vec::new())
 }
 
 async fn read_prefix(response: reqwest::Response, max_bytes: usize) -> String {
@@ -911,7 +1079,15 @@ async fn read_prefix(response: reqwest::Response, max_bytes: usize) -> String {
 enum CatalogSource {
     OpenAi,
     Unsloth,
+    /// Servers without a `/models` endpoint (Cloudflare Workers AI returns
+    /// 405). The list is curated: (model id, context window).
+    Static(&'static [(&'static str, Option<u64>)]),
 }
+
+/// Cloudflare Workers AI models this account can use. The OpenAI-compatible
+/// endpoint does not expose a catalogue, so `/model` reads this list.
+const CLOUDFLARE_MODELS: &[(&str, Option<u64>)] =
+    &[("@cf/google/gemma-4-26b-a4b-it", Some(256_000))];
 
 pub struct Client {
     pub endpoint: String,
@@ -962,6 +1138,9 @@ impl Client {
             catalog_source: match config.endpoint_profile {
                 EndpointProfile::Ollama => CatalogSource::OpenAi,
                 EndpointProfile::Unsloth => CatalogSource::Unsloth,
+                EndpointProfile::OpenRouter => CatalogSource::OpenAi,
+                EndpointProfile::Cloudflare => CatalogSource::Static(CLOUDFLARE_MODELS),
+                EndpointProfile::OllamaCloud => CatalogSource::OpenAi,
             },
             context_window: config.context_window,
             recovery_seconds: config.recovery_seconds,
@@ -977,6 +1156,12 @@ impl Client {
     /// Rebinds the client to a different endpoint profile without dropping the
     /// shared HTTP pool. Model capability caches are endpoint-specific, so they
     /// are cleared on every switch.
+    /// Remote (cloud) providers: their reasoning streams are usually long and
+    /// would overflow the transcript, so the UI can skip rendering them.
+    pub fn is_remote_endpoint(&self) -> bool {
+        self.endpoint_profile.is_remote()
+    }
+
     pub fn rebind(&mut self, config: &Config) {
         self.endpoint = config.endpoint.clone();
         self.api_key = config.api_key.clone();
@@ -986,6 +1171,9 @@ impl Client {
         self.catalog_source = match config.endpoint_profile {
             EndpointProfile::Ollama => CatalogSource::OpenAi,
             EndpointProfile::Unsloth => CatalogSource::Unsloth,
+            EndpointProfile::OpenRouter => CatalogSource::OpenAi,
+            EndpointProfile::Cloudflare => CatalogSource::Static(CLOUDFLARE_MODELS),
+            EndpointProfile::OllamaCloud => CatalogSource::OpenAi,
         };
         self.context_window = config.context_window;
         self.num_predict = config.num_predict;
@@ -1021,6 +1209,22 @@ impl Client {
         } else {
             None
         };
+        // Preload on the first prompt, never at startup: a multi-hundred-GB
+        // runner can take minutes to become ready and must not delay the UI.
+        if self.endpoint_profile == EndpointProfile::Ollama {
+            let mut on_load = || {
+                crate::ui::print_info(&crate::ui::warning(&format!(
+                    "· {} is not resident; loading it into Ollama…",
+                    self.model
+                )))
+            };
+            if let Err(error) = self.ensure_model_loaded(&self.model, &mut on_load).await {
+                crate::ui::print_info(&crate::ui::warning(&format!(
+                    "· Could not preload {}: {error}",
+                    self.model
+                )));
+            }
+        }
         let unique_storage;
         let unique: &[Message] = if has_duplicate_tool_call_ids(messages) {
             unique_storage = unique_tool_call_ids(messages);
@@ -1048,7 +1252,10 @@ impl Client {
             if let Some(think) = &self.ollama_think {
                 match think.as_str() {
                     "false" => {
+                        // Some GGUF templates keep emitting reasoning unless both
+                        // controls are set; "none" is Unsloth's explicit off state.
                         body["enable_thinking"] = json!(false);
+                        body["reasoning_effort"] = json!("none");
                     }
                     "true" => {
                         body["enable_thinking"] = json!(true);
@@ -1065,42 +1272,58 @@ impl Client {
                 }
             }
         }
-        if let Some(think) = &self.ollama_think {
-            if self.endpoint_profile == EndpointProfile::Unsloth {
-                // Already sent as enable_thinking/reasoning_effort above.
-                let _ = think;
-            } else {
-            // A previous attempt provably showed this model cannot think;
-            // do not repeat the rejected option on every request.
-            let disabled = self
-                .thinking_disabled
-                .lock()
-                .ok()
-                .map(|set| set.contains(&self.model))
-                .unwrap_or(false);
-            if !disabled {
-                // Ask Ollama once (cached) whether this model thinks at all: a
-                // model without the `thinking` capability rejects `think` with
-                // HTTP 400, so never send the option in the first place.
-                if self.model_lacks_thinking().await {
-                    if let Ok(mut set) = self.thinking_disabled.lock() {
-                        set.insert(self.model.clone());
-                    }
-                    crate::ui::print_info(&crate::ui::warning(&format!(
-                        "· {} does not support thinking; continuing without it.",
-                        self.model
-                    )));
-                } else {
-                    body["think"] = match think.as_str() {
-                        "false" => json!(false),
-                        "true" => json!(true),
-                        other => json!(other),
-                    };
-                    if !matches!(think.as_str(), "false" | "true") {
-                        self.warn_unmapped_level(think).await;
-                    }
+        // OpenRouter takes OpenAI-style reasoning controls: `reasoning.effort`
+        // (or `reasoning.enabled: false`) instead of Ollama's `think`.
+        if self.endpoint_profile == EndpointProfile::OpenRouter {
+            if let Some(think) = &self.ollama_think {
+                match think.as_str() {
+                    "false" => body["reasoning"] = json!({"enabled": false}),
+                    "true" => {}
+                    "low" | "medium" | "high" => body["reasoning"] = json!({"effort": think}),
+                    _ => body["reasoning"] = json!({"effort": "high"}),
                 }
             }
+        }
+        if let Some(think) = &self.ollama_think {
+            if self.endpoint_profile == EndpointProfile::Unsloth
+                || self.endpoint_profile == EndpointProfile::OpenRouter
+                || self.endpoint_profile == EndpointProfile::Cloudflare
+                || self.endpoint_profile == EndpointProfile::OllamaCloud
+            {
+                // Already handled above (or unsupported on these providers).
+                let _ = think;
+            } else {
+                // A previous attempt provably showed this model cannot think;
+                // do not repeat the rejected option on every request.
+                let disabled = self
+                    .thinking_disabled
+                    .lock()
+                    .ok()
+                    .map(|set| set.contains(&self.model))
+                    .unwrap_or(false);
+                if !disabled {
+                    // Ask Ollama once (cached) whether this model thinks at all: a
+                    // model without the `thinking` capability rejects `think` with
+                    // HTTP 400, so never send the option in the first place.
+                    if self.model_lacks_thinking().await {
+                        if let Ok(mut set) = self.thinking_disabled.lock() {
+                            set.insert(self.model.clone());
+                        }
+                        crate::ui::print_info(&crate::ui::warning(&format!(
+                            "· {} does not support thinking; continuing without it.",
+                            self.model
+                        )));
+                    } else {
+                        body["think"] = match think.as_str() {
+                            "false" => json!(false),
+                            "true" => json!(true),
+                            other => json!(other),
+                        };
+                        if !matches!(think.as_str(), "false" | "true") {
+                            self.warn_unmapped_level(think).await;
+                        }
+                    }
+                }
             }
         }
         if let Some(tools) = tools {
@@ -1270,6 +1493,21 @@ impl Client {
 
         let mut parser =
             StreamParser::new(on_text, on_reasoning, on_tool_call, native, content_type);
+        // Nombres de las tools anunciadas: `finish` los usa para recuperar
+        // llamadas fusionadas (nombre concatenado + objetos JSON pegados).
+        let known: Vec<String> = body["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !known.is_empty() {
+            parser.set_known_tools(known);
+        }
         let mut stream = response.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
         while let Some(chunk) = stream.next().await {
@@ -1313,6 +1551,17 @@ impl Client {
     }
 
     pub async fn list_models(&self) -> Result<Vec<ModelEntry>> {
+        if let CatalogSource::Static(entries) = self.catalog_source {
+            return Ok(entries
+                .iter()
+                .map(|(id, context_window)| ModelEntry {
+                    id: (*id).to_string(),
+                    context_window: *context_window,
+                    input_modalities: Some(vec!["text".to_string()]),
+                    supports_tools: Some(true),
+                })
+                .collect());
+        }
         let unsloth = self.catalog_source == CatalogSource::Unsloth;
         let (entries, unsloth) = if unsloth {
             let root = ollama_base_url(&self.endpoint);
@@ -1384,8 +1633,9 @@ impl Client {
             }
             (downloaded_entries, true)
         } else {
-            let url = models_endpoint(&self.endpoint)
-                .ok_or_else(|| anyhow!("Cannot derive the model catalog URL from this endpoint."))?;
+            let url = models_endpoint(&self.endpoint).ok_or_else(|| {
+                anyhow!("Cannot derive the model catalog URL from this endpoint.")
+            })?;
             let mut request = self
                 .http
                 .get(url)
@@ -1643,6 +1893,69 @@ impl Client {
         })?;
         let length = entry.get("context_length").and_then(Value::as_u64)?;
         (length >= self.context_window).then_some(length)
+    }
+
+    /// Loads the configured model into Ollama when `/api/ps` says it is not
+    /// resident. Native `/api/generate` with an empty prompt makes the runner
+    /// ready without generating text; `keep_alive: -1` keeps it resident for
+    /// the session. Returns true only when a load request was actually issued.
+    pub async fn ensure_model_loaded(
+        &self,
+        model: &str,
+        on_load: &mut dyn FnMut(),
+    ) -> Result<bool> {
+        if self.endpoint_profile != EndpointProfile::Ollama {
+            return Ok(false);
+        }
+        let base = ollama_base_url(&self.endpoint);
+        if base.is_empty() {
+            return Ok(false);
+        }
+        let mut ps = self
+            .http
+            .get(format!("{base}/api/ps"))
+            .timeout(Duration::from_secs(3));
+        if let Some(api_key) = &self.api_key {
+            ps = ps.bearer_auth(api_key);
+        }
+        if let Ok(response) = ps.send().await {
+            if let Ok(payload) = response.json::<Value>().await {
+                let resident =
+                    payload
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .is_some_and(|models| {
+                            models.iter().any(|entry| {
+                                entry
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| entry.get("model").and_then(Value::as_str))
+                                    .is_some_and(|name| same_model_name(name, model))
+                            })
+                        });
+                if resident {
+                    return Ok(false);
+                }
+            }
+        }
+        on_load();
+        let mut request = self.http.post(format!("{base}/api/generate")).json(&json!({
+            "model": model,
+            "prompt": "",
+            "keep_alive": -1,
+            "stream": false,
+            "options": { "num_ctx": self.context_window },
+        }));
+        if let Some(api_key) = &self.api_key {
+            request = request.bearer_auth(api_key);
+        }
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let detail = response.text().await.unwrap_or_default();
+            bail!("model load failed: HTTP {status} {detail}");
+        }
+        Ok(true)
     }
 
     /// Whether the model provably cannot think (`thinking` absent from its
@@ -1923,6 +2236,16 @@ mod tests {
         assert!(is_recoverable_endpoint_error(&connect, 0));
         let rate_limited = anyhow::anyhow!("Endpoint returned HTTP 429: too many requests");
         assert!(is_recoverable_endpoint_error(&rate_limited, 0));
+        // An exhausted daily allowance is not a temporary rate limit: retrying
+        // only wastes the recovery window.
+        let cloudflare_quota = anyhow::anyhow!(
+            "Endpoint returned HTTP 429: {{\"errors\":[{{\"message\":\"AiError: you have used up your daily free allocation of 10,000 neurons\"}}]}}"
+        );
+        assert!(!is_recoverable_endpoint_error(&cloudflare_quota, 0));
+        let openrouter_quota = anyhow::anyhow!(
+            "Endpoint returned HTTP 429: {{\"error\":\"quota_exceeded: free token allowance reached\"}}"
+        );
+        assert!(!is_recoverable_endpoint_error(&openrouter_quota, 0));
         let server_error = anyhow::anyhow!("Endpoint returned HTTP 503: unavailable");
         assert!(is_recoverable_endpoint_error(&server_error, 0));
         let bad_request = anyhow::anyhow!("Endpoint returned HTTP 400: bad request");
@@ -2178,8 +2501,7 @@ mod tests {
         let server_bodies = std::sync::Arc::clone(&bodies);
         let server = tokio::spawn(async move {
             const PS: &str = "{\"models\":[{\"name\":\"test-model\",\"context_length\":65536}]}";
-            const BODY: &str =
-                "{\"message\":{\"content\":\"ok\"}}\n{\"done\":true,\"eval_count\":1,\"prompt_eval_count\":1}\n";
+            const BODY: &str = "{\"message\":{\"content\":\"ok\"}}\n{\"done\":true,\"eval_count\":1,\"prompt_eval_count\":1}\n";
             loop {
                 let (mut socket, _) = listener.accept().await.expect("accept");
                 let server_bodies = std::sync::Arc::clone(&server_bodies);
@@ -2196,12 +2518,7 @@ mod tests {
                             PS.len(),
                             PS
                         )
-                    } else if request
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .contains("/api/show")
-                    {
+                    } else if request.lines().next().unwrap_or("").contains("/api/show") {
                         "HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
                             .to_string()
                     } else {
@@ -2268,6 +2585,178 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ensure_model_loaded_preloads_when_not_resident() {
+        use crate::config::PermissionMode;
+        use std::path::PathBuf;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let address = listener.local_addr().expect("mock address");
+        let bodies = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let server_bodies = std::sync::Arc::clone(&bodies);
+        let server = tokio::spawn(async move {
+            const PS: &str = "{\"models\":[]}";
+            const DONE: &str = "{\"response\":\"\",\"done\":true}";
+            loop {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let server_bodies = std::sync::Arc::clone(&server_bodies);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 16 * 1024];
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..count]).to_string();
+                    let reply: String = if request.lines().next().unwrap_or("").contains("/api/ps")
+                    {
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            PS.len(),
+                            PS
+                        )
+                    } else {
+                        server_bodies.lock().await.push(
+                            request
+                                .split("\r\n\r\n")
+                                .nth(1)
+                                .unwrap_or_default()
+                                .to_string(),
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            DONE.len(),
+                            DONE
+                        )
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let config = Config {
+            endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::Ollama,
+            api_key: None,
+            model: "test-model".to_string(),
+            context_window: 32768,
+            timeout_ms: 5_000,
+            max_rounds: 32,
+            recovery_seconds: 240,
+            num_predict: 0,
+            config_files: String::new(),
+            ollama_think: None,
+            input_modalities: vec!["text".to_string()],
+            terminal_mode: PermissionMode::Off,
+            skills_mode: PermissionMode::Off,
+            mcp_mode: PermissionMode::Off,
+            root: PathBuf::from("."),
+            workspace_name: "test".to_string(),
+        };
+        let client = Client::new(&config).expect("client");
+        let loaded = client
+            .ensure_model_loaded("test-model", &mut || {})
+            .await
+            .expect("load");
+        let _ = server.abort();
+
+        assert!(loaded, "model must be loaded when absent from /api/ps");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let body = bodies.lock().await.join("\n");
+        assert!(
+            body.contains("\"model\":\"test-model\""),
+            "load must name the configured model: {body}"
+        );
+        assert!(
+            body.contains("\"keep_alive\":-1"),
+            "load must pin the runner: {body}"
+        );
+        assert!(
+            body.contains("\"num_ctx\":32768"),
+            "load must use the configured window: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_model_loaded_skips_when_resident() {
+        use crate::config::PermissionMode;
+        use std::path::PathBuf;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let address = listener.local_addr().expect("mock address");
+        let bodies = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let server_bodies = std::sync::Arc::clone(&bodies);
+        let server = tokio::spawn(async move {
+            const PS: &str =
+                "{\"models\":[{\"name\":\"test-model:latest\",\"context_length\":32768}]}";
+            loop {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let server_bodies = std::sync::Arc::clone(&server_bodies);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 16 * 1024];
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..count]).to_string();
+                    let reply: String = if request.lines().next().unwrap_or("").contains("/api/ps")
+                    {
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            PS.len(),
+                            PS
+                        )
+                    } else {
+                        server_bodies.lock().await.push(
+                            request
+                                .split("\r\n\r\n")
+                                .nth(1)
+                                .unwrap_or_default()
+                                .to_string(),
+                        );
+                        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                            .to_string()
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let config = Config {
+            endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::Ollama,
+            api_key: None,
+            model: "test-model".to_string(),
+            context_window: 32768,
+            timeout_ms: 5_000,
+            max_rounds: 32,
+            recovery_seconds: 240,
+            num_predict: 0,
+            config_files: String::new(),
+            ollama_think: None,
+            input_modalities: vec!["text".to_string()],
+            terminal_mode: PermissionMode::Off,
+            skills_mode: PermissionMode::Off,
+            mcp_mode: PermissionMode::Off,
+            root: PathBuf::from("."),
+            workspace_name: "test".to_string(),
+        };
+        let client = Client::new(&config).expect("client");
+        let loaded = client
+            .ensure_model_loaded("test-model", &mut || {})
+            .await
+            .expect("load");
+        let _ = server.abort();
+
+        assert!(!loaded, "resident model must not be loaded again");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            bodies.lock().await.is_empty(),
+            "resident model must not trigger /api/generate"
+        );
+    }
+
+    #[tokio::test]
     async fn unsloth_think_maps_to_openai_compatible_controls() {
         use crate::config::PermissionMode;
         use std::path::PathBuf;
@@ -2281,7 +2770,8 @@ mod tests {
         let bodies = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let server_bodies = std::sync::Arc::clone(&bodies);
         let server = tokio::spawn(async move {
-            const BODY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+            const BODY: &str =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
             loop {
                 let (mut socket, _) = listener.accept().await.expect("accept");
                 let server_bodies = std::sync::Arc::clone(&server_bodies);
@@ -2351,6 +2841,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn openrouter_think_maps_to_reasoning_effort() {
+        use crate::config::PermissionMode;
+        use std::path::PathBuf;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let address = listener.local_addr().expect("mock address");
+        let bodies = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let server_bodies = std::sync::Arc::clone(&bodies);
+        let server = tokio::spawn(async move {
+            const BODY: &str =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+            loop {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let server_bodies = std::sync::Arc::clone(&server_bodies);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 16 * 1024];
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..count]).to_string();
+                    server_bodies.lock().await.push(
+                        request
+                            .split("\r\n\r\n")
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        BODY.len(),
+                        BODY
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let config = Config {
+            endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::OpenRouter,
+            api_key: None,
+            model: "nvidia/nemotron-3.5-lightning:free".to_string(),
+            context_window: 32768,
+            timeout_ms: 5_000,
+            max_rounds: 32,
+            recovery_seconds: 240,
+            num_predict: 0,
+            config_files: String::new(),
+            ollama_think: Some("low".to_string()),
+            input_modalities: vec!["text".to_string()],
+            terminal_mode: PermissionMode::Off,
+            skills_mode: PermissionMode::Off,
+            mcp_mode: PermissionMode::Off,
+            root: PathBuf::from("."),
+            workspace_name: "test".to_string(),
+        };
+        let client = Client::new(&config).expect("client");
+        let mut text = String::new();
+        let mut on_text = |chunk: &str| text.push_str(chunk);
+        let mut on_reasoning = |_chunk: &str| {};
+        let mut on_tool_call = |_name: &str| {};
+        client
+            .complete(
+                &[Message::user("hi")],
+                None,
+                &mut on_text,
+                &mut on_reasoning,
+                &mut on_tool_call,
+            )
+            .await
+            .expect("completion");
+        let _ = server.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let body = bodies.lock().await.join("\n");
+        assert!(
+            body.contains("\"reasoning\":{\"effort\":\"low\"}"),
+            "expected reasoning.effort=low, got: {body}"
+        );
+        assert!(
+            !body.contains("\"enable_thinking\""),
+            "Unsloth control leaked: {body}"
+        );
+        assert!(!body.contains("\"think\""), "native think leaked: {body}");
+    }
+
+    #[tokio::test]
     async fn smaller_loaded_context_keeps_the_configured_window() {
         use crate::config::PermissionMode;
         use std::path::PathBuf;
@@ -2365,8 +2943,7 @@ mod tests {
         let server_bodies = std::sync::Arc::clone(&bodies);
         let server = tokio::spawn(async move {
             const PS: &str = "{\"models\":[{\"name\":\"test-model\",\"context_length\":20480}]}";
-            const BODY: &str =
-                "{\"message\":{\"content\":\"ok\"}}\n{\"done\":true,\"eval_count\":1,\"prompt_eval_count\":1}\n";
+            const BODY: &str = "{\"message\":{\"content\":\"ok\"}}\n{\"done\":true,\"eval_count\":1,\"prompt_eval_count\":1}\n";
             loop {
                 let (mut socket, _) = listener.accept().await.expect("accept");
                 let server_bodies = std::sync::Arc::clone(&server_bodies);
@@ -2383,12 +2960,7 @@ mod tests {
                             PS.len(),
                             PS
                         )
-                    } else if request
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .contains("/api/show")
-                    {
+                    } else if request.lines().next().unwrap_or("").contains("/api/show") {
                         "HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
                             .to_string()
                     } else {
@@ -2478,8 +3050,7 @@ mod tests {
         let bodies = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let server_bodies = std::sync::Arc::clone(&bodies);
         let server = tokio::spawn(async move {
-            const BODY: &str =
-                "{\"message\":{\"content\":\"ok\"}}\n{\"done\":true,\"eval_count\":1,\"prompt_eval_count\":1}\n";
+            const BODY: &str = "{\"message\":{\"content\":\"ok\"}}\n{\"done\":true,\"eval_count\":1,\"prompt_eval_count\":1}\n";
             loop {
                 let (mut socket, _) = listener.accept().await.expect("accept");
                 let server_bodies = std::sync::Arc::clone(&server_bodies);
@@ -2495,12 +3066,7 @@ mod tests {
                     {
                         "HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
                             .to_string()
-                    } else if request
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .contains("/api/ps")
-                    {
+                    } else if request.lines().next().unwrap_or("").contains("/api/ps") {
                         // Unknown load state: the configured window goes out.
                         "HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
                             .to_string()
@@ -2624,22 +3190,45 @@ mod tests {
             .expect("bind mock server");
         let address = listener.local_addr().expect("mock address");
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept");
-            let mut request = [0u8; 16 * 1024];
-            let _ = socket.read(&mut request).await.expect("read request");
-            let body = concat!(
-                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],",
-                "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n",
-                "data: [DONE]\n\n"
-            );
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket
-                .write_all(response.as_bytes())
-                .await
-                .expect("write response");
+            const PS: &str = "{\"models\":[{\"name\":\"test-model\",\"context_length\":8192}]}";
+            const DONE: &str = "{\"response\":\"\",\"done\":true}";
+            loop {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut request = [0u8; 16 * 1024];
+                let count = socket.read(&mut request).await.expect("read request");
+                let request = String::from_utf8_lossy(&request[..count]).to_string();
+                let first = request.lines().next().unwrap_or("");
+                let response = if first.contains("/api/ps") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        PS.len(),
+                        PS
+                    )
+                } else if first.contains("/api/generate") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        DONE.len(),
+                        DONE
+                    )
+                } else {
+                    let body = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],",
+                        "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+                if !first.contains("/api/ps") {
+                    break;
+                }
+            }
         });
 
         let config = Config {
@@ -2723,12 +3312,18 @@ mod tests {
                     continue;
                 }
                 if request.lines().next().unwrap_or("").contains("/api/ps") {
+                    // Resident: preloading must not add a /api/generate request.
+                    const PS: &str =
+                        "{\"models\":[{\"name\":\"ministral-3:14b\",\"context_length\":8192}]}";
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        PS.len(),
+                        PS
+                    );
                     socket
-                        .write_all(
-                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
-                        )
+                        .write_all(reply.as_bytes())
                         .await
-                        .expect("write probe reply");
+                        .expect("write ps reply");
                     continue;
                 }
                 let body = request
@@ -2955,9 +3550,14 @@ mod tests {
                         SHOW
                     )
                 } else if request.lines().next().unwrap_or("").contains("/api/ps") {
-                    // Unknown load state: keep the configured window.
-                    "HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
-                        .to_string()
+                    // Resident: preloading must not add a /api/generate request.
+                    const PS: &str =
+                        "{\"models\":[{\"name\":\"qwen-nothink\",\"context_length\":8192}]}";
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        PS.len(),
+                        PS
+                    )
                 } else {
                     server_bodies.lock().await.push(
                         request
