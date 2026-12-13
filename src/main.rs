@@ -229,6 +229,28 @@ async fn next_event(
 }
 
 fn cycle_think(agent: &mut Agent, footer: &Footer) {
+    if agent.config.endpoint_profile == EndpointProfile::StrataLocal {
+        // rustingstrata solo acepta enable_thinking on/off por request
+        // (chat_template_kwargs; el default del serve es --think false).
+        // Ciclo auto -> off -> on -> auto, igual que Unsloth.
+        let next = match agent.config.ollama_think.as_deref() {
+            None => Some("false".to_string()),
+            Some("false") => Some("true".to_string()),
+            Some("true") => None,
+            Some(_) => Some("false".to_string()),
+        };
+        agent.config.ollama_think = next.clone();
+        agent.client.ollama_think = next.clone();
+        if let Err(error) = config::persist_think(EndpointProfile::StrataLocal, next.as_deref()) {
+            ui::print_error(&format!("· could not save thinking mode: {error}"));
+        }
+        agent.set_activity(footer, "Ready", agent.last_rate);
+        ui::print_info(&ui::warning(&format!(
+            "· Thinking: {} · applies to the next request.",
+            agent.think_label_string()
+        )));
+        return;
+    }
     if agent.config.endpoint_profile == EndpointProfile::Unsloth {
         // Unsloth takes enable_thinking/reasoning_effort on the OpenAI path.
         // Cycle auto -> off -> on -> auto so the load-time default stays reachable.
@@ -486,6 +508,7 @@ async fn select_endpoint_interactive(
 ) -> Option<EndpointProfile> {
     let profiles = [
         EndpointProfile::Ollama,
+        EndpointProfile::StrataLocal,
         EndpointProfile::Unsloth,
         EndpointProfile::OpenRouter,
         EndpointProfile::Cloudflare,

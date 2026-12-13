@@ -32,7 +32,11 @@ impl PermissionMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EndpointProfile {
     Ollama,
+    StrataLocal,
     Unsloth,
+    OpenRouter,
+    Cloudflare,
+    OllamaCloud,
 }
 
 impl EndpointProfile {
@@ -40,7 +44,13 @@ impl EndpointProfile {
         match value.trim().to_lowercase().as_str() {
             "ollama" | "1" => Ok(Self::Ollama),
             "unsloth" | "2" => Ok(Self::Unsloth),
-            _ => bail!("Unknown endpoint profile `{value}`. Use ollama or unsloth."),
+            "openrouter" | "3" => Ok(Self::OpenRouter),
+            "cloudflare" | "4" => Ok(Self::Cloudflare),
+            "ollama-cloud" | "ollama_cloud" | "ollamac" | "5" => Ok(Self::OllamaCloud),
+            "strata" | "6" => Ok(Self::StrataLocal),
+            _ => bail!(
+                "Unknown endpoint profile `{value}`. Use ollama, unsloth, openrouter, cloudflare, ollama-cloud or strata."
+            ),
         }
     }
 
@@ -48,6 +58,17 @@ impl EndpointProfile {
         let lower = endpoint.to_lowercase();
         if lower.contains(":8888") || lower.contains("unsloth") {
             Self::Unsloth
+        } else if lower.contains(":8085") || lower.contains("rusting_strata") || lower.contains("strata") {
+            // The rustingstrata serve lives on :8085. Match it before the
+            // Ollama fallback or "strata" paths would ride the local profile.
+            Self::StrataLocal
+        } else if lower.contains("ollama.com") {
+            // Matches both the current host and the retired `api.ollama.com`.
+            Self::OllamaCloud
+        } else if lower.contains("openrouter.ai") || lower.contains("openrouter") {
+            Self::OpenRouter
+        } else if lower.contains("cloudflare.com") || lower.contains("cloudflare") {
+            Self::Cloudflare
         } else {
             Self::Ollama
         }
@@ -57,6 +78,10 @@ impl EndpointProfile {
         match self {
             Self::Ollama => "ollama",
             Self::Unsloth => "unsloth",
+            Self::OpenRouter => "openrouter",
+            Self::Cloudflare => "cloudflare",
+            Self::OllamaCloud => "ollama-cloud",
+            Self::StrataLocal => "strata",
         }
     }
 
@@ -64,6 +89,12 @@ impl EndpointProfile {
         match self {
             Self::Ollama => "http://127.0.0.1:11434/v1",
             Self::Unsloth => "http://127.0.0.1:8888/v1",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::Cloudflare => {
+                "https://api.cloudflare.com/client/v4/accounts/7f246735ad91a5e48bb06730471b671b/ai/v1"
+            }
+            Self::OllamaCloud => "https://ollama.com/v1",
+            Self::StrataLocal => "http://127.0.0.1:8085/v1",
         }
     }
 
@@ -71,6 +102,12 @@ impl EndpointProfile {
         match self {
             Self::Ollama => "http://127.0.0.1:11434/v1/chat/completions",
             Self::Unsloth => "http://127.0.0.1:8888/v1/chat/completions",
+            Self::OpenRouter => "https://openrouter.ai/api/v1/chat/completions",
+            Self::Cloudflare => {
+                "https://api.cloudflare.com/client/v4/accounts/7f246735ad91a5e48bb06730471b671b/ai/v1/chat/completions"
+            }
+            Self::OllamaCloud => "https://ollama.com/v1/chat/completions",
+            Self::StrataLocal => "http://127.0.0.1:8085/v1/chat/completions",
         }
     }
 
@@ -78,10 +115,34 @@ impl EndpointProfile {
         "ollama"
     }
 
+    /// Environment variable that holds the bearer token for this profile.
+    /// Local servers accept the literal `ollama`; the remote providers read a
+    /// dedicated key so switching profiles does not overwrite `OPENAI_API_KEY`.
+    pub fn api_key_env(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "RUSTAGENT_OPENROUTER_KEY",
+            Self::Cloudflare => "RUSTAGENT_CLOUDFLARE_KEY",
+            Self::OllamaCloud => "RUSTAGENT_OLLAMA_CLOUD_KEY",
+            _ => "OPENAI_API_KEY",
+        }
+    }
+
+    /// Remote (cloud) providers: their keys live in dedicated env vars and the
+    /// native Ollama-style controls must not be sent.
+    pub fn is_remote(self) -> bool {
+        matches!(
+            self,
+            Self::OpenRouter | Self::Cloudflare | Self::OllamaCloud
+        )
+    }
+
     pub fn default_think(self) -> Option<String> {
         match self {
             Self::Ollama => Some("low".to_string()),
-            Self::Unsloth => None,
+            Self::Unsloth | Self::OpenRouter | Self::Cloudflare | Self::OllamaCloud => None,
+            // rustingstrata serve no soporta `think` de Ollama: el modo de
+            // razonamiento lo maneja su propio template/draft.
+            Self::StrataLocal => None,
         }
     }
 
@@ -89,6 +150,11 @@ impl EndpointProfile {
         match self {
             Self::Ollama => "qwen3.5:9b",
             Self::Unsloth => "bartowski/RadixArk_DaisyRose-27B-GGUF",
+            Self::OpenRouter => "nvidia/nemotron-3-ultra-550b-a55b:free",
+            Self::Cloudflare => "@cf/google/gemma-4-26b-a4b-it",
+            Self::OllamaCloud => "deepseek-v4.1-flash",
+            // El id que rustingstrata serve anuncia en /v1/models.
+            Self::StrataLocal => "Swift-Qwen4-35B-A3B-IQ2_S",
         }
     }
 
@@ -96,6 +162,10 @@ impl EndpointProfile {
         match self {
             Self::Ollama => "RUSTAGENT_OLLAMA_MODEL",
             Self::Unsloth => "RUSTAGENT_UNSLOTH_MODEL",
+            Self::OpenRouter => "RUSTAGENT_OPENROUTER_MODEL",
+            Self::Cloudflare => "RUSTAGENT_CLOUDFLARE_MODEL",
+            Self::OllamaCloud => "RUSTAGENT_OLLAMA_CLOUD_MODEL",
+            Self::StrataLocal => "RUSTAGENT_STRATA_MODEL",
         }
     }
 
@@ -103,6 +173,10 @@ impl EndpointProfile {
         match self {
             Self::Ollama => "OPENAI_OLLAMA_THINK",
             Self::Unsloth => "RUSTAGENT_UNSLOTH_THINK",
+            Self::OpenRouter => "RUSTAGENT_OPENROUTER_THINK",
+            Self::Cloudflare => "RUSTAGENT_CLOUDFLARE_THINK",
+            Self::OllamaCloud => "RUSTAGENT_OLLAMA_CLOUD_THINK",
+            Self::StrataLocal => "RUSTAGENT_STRATA_THINK",
         }
     }
 }
@@ -324,14 +398,18 @@ pub fn persist_endpoint(
         .filter(|value| !value.is_empty())
         .unwrap_or("auto")
         .to_string();
-    let values = [
+    let mut values = vec![
         ("RUSTAGENT_ENDPOINT_PROFILE", profile.as_str().to_string()),
         ("OPENAI_BASE_URL", profile.base_url().to_string()),
-        ("OPENAI_API_KEY", profile.api_key().to_string()),
         ("OPENAI_MODEL", model.to_string()),
         (profile.model_env_key(), model.to_string()),
         (profile.think_env_key(), think_value),
     ];
+    // Local profiles share the literal `ollama` token. Remote profiles keep
+    // their dedicated key variable, so never overwrite `OPENAI_API_KEY` with it.
+    if !profile.is_remote() {
+        values.push(("OPENAI_API_KEY", profile.api_key().to_string()));
+    }
     let mut set = HashSet::new();
     for (key, _) in &values {
         set.insert((*key).to_string());
@@ -392,7 +470,10 @@ fn write_env_values(
     let mut output = String::new();
     let mut seen: HashSet<String> = HashSet::new();
     for line in contents.lines() {
-        let key = line.split_once('=').map(|(key, _)| key.trim()).unwrap_or("");
+        let key = line
+            .split_once('=')
+            .map(|(key, _)| key.trim())
+            .unwrap_or("");
         if replace.contains(key) {
             if let Some((_, value)) = values.iter().find(|(candidate, _)| *candidate == key) {
                 output.push_str(&format!("{key}={value}\n"));
@@ -421,10 +502,11 @@ fn write_env_values(
     Ok(())
 }
 
-pub fn load() -> Result<Config> {
+/// Merged environment with the same precedence used by `load`: process
+/// environment, project `.env`, user config, then `.env` files next to the
+/// binary. First value loaded wins.
+fn merged_env() -> (HashMap<String, String>, Vec<String>) {
     let mut env: HashMap<String, String> = std::env::vars().collect();
-    // Precedence (highest first): process environment, project `.env`, user config,
-    // `.env` next to the binary. First value loaded wins.
     let mut config_files: Vec<String> = Vec::new();
     if load_env(Path::new(".env"), &mut env) > 0 {
         config_files.push(".env".to_string());
@@ -452,6 +534,23 @@ pub fn load() -> Result<Config> {
             }
         }
     }
+    (env, config_files)
+}
+
+/// Bearer token for a profile, resolved exactly like `load` does: the
+/// profile's dedicated variable first, then `OPENAI_API_KEY`. Local profiles
+/// fall back to the literal `ollama` when no variable is set.
+pub fn api_key_for(profile: EndpointProfile) -> Option<String> {
+    let (env, _) = merged_env();
+    env.get(profile.api_key_env())
+        .or_else(|| env.get("OPENAI_API_KEY"))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| (!profile.is_remote()).then(|| profile.api_key().to_string()))
+}
+
+pub fn load() -> Result<Config> {
+    let (env, config_files) = merged_env();
 
     let configured_endpoint = make_endpoint(
         env.get("OPENAI_BASE_URL")
@@ -510,9 +609,13 @@ pub fn load() -> Result<Config> {
         endpoint,
         endpoint_profile,
         api_key: env
-            .get("OPENAI_API_KEY")
+            .get(endpoint_profile.api_key_env())
+            .or_else(|| env.get("OPENAI_API_KEY"))
             .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty()),
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                (!endpoint_profile.is_remote()).then(|| endpoint_profile.api_key().to_string())
+            }),
         model,
         context_window,
         timeout_ms: non_negative_integer(env.get("OPENAI_TIMEOUT_MS"), "OPENAI_TIMEOUT_MS", 0)?,
@@ -529,8 +632,12 @@ pub fn load() -> Result<Config> {
             crate::openai::DEFAULT_NUM_PREDICT,
         )?,
         ollama_think: match endpoint_profile {
-            EndpointProfile::Unsloth => {
-                let saved = env.get(EndpointProfile::Unsloth.think_env_key());
+            EndpointProfile::Unsloth
+            | EndpointProfile::OpenRouter
+            | EndpointProfile::Cloudflare
+            | EndpointProfile::OllamaCloud
+            | EndpointProfile::StrataLocal => {
+                let saved = env.get(endpoint_profile.think_env_key());
                 parse_ollama_think(saved)?
             }
             EndpointProfile::Ollama => {
@@ -642,16 +749,28 @@ mod tests {
         // Local endpoints always run on the base budget, whatever the cloud
         // override says: prefill speed is the local constraint.
         assert_eq!(
-            resolve_window_for_endpoint("http://127.0.0.1:11434/v1/chat/completions", 32_768, 131_072),
+            resolve_window_for_endpoint(
+                "http://127.0.0.1:11434/v1/chat/completions",
+                32_768,
+                131_072
+            ),
             32_768
         );
         assert_eq!(
-            resolve_window_for_endpoint("http://localhost:11434/v1/chat/completions", 32_768, 131_072),
+            resolve_window_for_endpoint(
+                "http://localhost:11434/v1/chat/completions",
+                32_768,
+                131_072
+            ),
             32_768
         );
         // Cloud endpoints take the override when one is set...
         assert_eq!(
-            resolve_window_for_endpoint("https://api.openai.com/v1/chat/completions", 32_768, 131_072),
+            resolve_window_for_endpoint(
+                "https://api.openai.com/v1/chat/completions",
+                32_768,
+                131_072
+            ),
             131_072
         );
         // ...and keep the base budget when the override is zero (unset).
@@ -816,5 +935,60 @@ mod tests {
         );
         assert!(parse_input_modalities(Some(&"image".to_string())).is_err());
         assert!(parse_input_modalities(Some(&"text,audio".to_string())).is_err());
+    }
+
+    #[test]
+    fn cloud_profiles_parse_detect_and_use_dedicated_keys() {
+        assert_eq!(
+            EndpointProfile::parse("openrouter").unwrap(),
+            EndpointProfile::OpenRouter
+        );
+        assert_eq!(
+            EndpointProfile::parse("cloudflare").unwrap(),
+            EndpointProfile::Cloudflare
+        );
+        assert_eq!(
+            EndpointProfile::parse("ollama-cloud").unwrap(),
+            EndpointProfile::OllamaCloud
+        );
+        assert_eq!(
+            EndpointProfile::parse("3").unwrap(),
+            EndpointProfile::OpenRouter
+        );
+        assert_eq!(
+            EndpointProfile::parse("4").unwrap(),
+            EndpointProfile::Cloudflare
+        );
+        assert_eq!(
+            EndpointProfile::parse("5").unwrap(),
+            EndpointProfile::OllamaCloud
+        );
+        assert_eq!(
+            EndpointProfile::from_endpoint("https://openrouter.ai/api/v1/chat/completions"),
+            EndpointProfile::OpenRouter
+        );
+        assert_eq!(
+            EndpointProfile::from_endpoint("https://api.cloudflare.com/client/v4/x/ai/v1"),
+            EndpointProfile::Cloudflare
+        );
+        assert_eq!(
+            EndpointProfile::from_endpoint("https://api.ollama.com/v1/chat/completions"),
+            EndpointProfile::OllamaCloud
+        );
+        assert_eq!(
+            EndpointProfile::OpenRouter.api_key_env(),
+            "RUSTAGENT_OPENROUTER_KEY"
+        );
+        assert_eq!(
+            EndpointProfile::Cloudflare.api_key_env(),
+            "RUSTAGENT_CLOUDFLARE_KEY"
+        );
+        assert_eq!(
+            EndpointProfile::OllamaCloud.api_key_env(),
+            "RUSTAGENT_OLLAMA_CLOUD_KEY"
+        );
+        assert_eq!(EndpointProfile::Ollama.api_key_env(), "OPENAI_API_KEY");
+        assert!(EndpointProfile::OpenRouter.is_remote());
+        assert!(!EndpointProfile::Ollama.is_remote());
     }
 }

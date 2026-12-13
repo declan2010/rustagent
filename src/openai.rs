@@ -1021,6 +1021,12 @@ fn split_balanced_objects(s: &str) -> Vec<Value> {
     out
 }
 
+/// True for Ollama local-catalog entries that are remote placeholders
+/// (the `-cloud` refs served by Ollama 0.40+, which run on ollama.com).
+fn is_cloud_placeholder(id: &str) -> bool {
+    id.ends_with("-cloud") || id.ends_with(":cloud")
+}
+
 /// Decodifica un nombre concatenado: busca descomponer `full` en `need`
 /// nombres de tools anunciados, en orden. Devuelve la primera que matchea.
 fn split_concat_name(full: &str, known: &[String], need: usize) -> Option<Vec<String>> {
@@ -1141,6 +1147,7 @@ impl Client {
                 EndpointProfile::OpenRouter => CatalogSource::OpenAi,
                 EndpointProfile::Cloudflare => CatalogSource::Static(CLOUDFLARE_MODELS),
                 EndpointProfile::OllamaCloud => CatalogSource::OpenAi,
+                EndpointProfile::StrataLocal => CatalogSource::OpenAi,
             },
             context_window: config.context_window,
             recovery_seconds: config.recovery_seconds,
@@ -1174,6 +1181,7 @@ impl Client {
             EndpointProfile::OpenRouter => CatalogSource::OpenAi,
             EndpointProfile::Cloudflare => CatalogSource::Static(CLOUDFLARE_MODELS),
             EndpointProfile::OllamaCloud => CatalogSource::OpenAi,
+            EndpointProfile::StrataLocal => CatalogSource::OpenAi,
         };
         self.context_window = config.context_window;
         self.num_predict = config.num_predict;
@@ -1326,6 +1334,20 @@ impl Client {
                         // Unsloth's effort values: minimal/low/medium/high/max/xhigh
                         body["enable_thinking"] = json!(true);
                         body["reasoning_effort"] = json!(level);
+                    }
+                }
+            }
+        }
+        if self.endpoint_profile == EndpointProfile::StrataLocal {
+            // rustingstrata serve arranca con --think false; el override por
+            // request es chat_template_kwargs.enable_thinking (solo on/off).
+            if let Some(think) = &self.ollama_think {
+                match think.as_str() {
+                    "false" | "none" => {
+                        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+                    }
+                    _ => {
+                        body["chat_template_kwargs"] = json!({"enable_thinking": true});
                     }
                 }
             }
@@ -1732,6 +1754,14 @@ impl Client {
             if id.is_empty() || id.chars().any(|character| character.is_control()) {
                 continue;
             }
+            // Endpoint 1 (Ollama local): las entradas -cloud no corren en el
+            // daemon local (son referencias remotas que viven en el perfil
+            // OllamaCloud, endpoint 5). En la lista local sobran.
+            if self.endpoint_profile == EndpointProfile::Ollama
+                && is_cloud_placeholder(id)
+            {
+                continue;
+            }
             if !seen.insert(id.to_string()) {
                 continue;
             }
@@ -1739,7 +1769,9 @@ impl Client {
                 .get("context_window")
                 .and_then(Value::as_u64)
                 .or_else(|| entry.get("context_length").and_then(Value::as_u64))
-                .or_else(|| entry.get("max_position_embeddings").and_then(Value::as_u64));
+                .or_else(|| entry.get("max_position_embeddings").and_then(Value::as_u64))
+                // rustingstrata la anuncia en meta.n_ctx.
+                .or_else(|| entry.pointer("/meta/n_ctx").and_then(Value::as_u64));
             let input_modalities = if unsloth {
                 let vision = entry
                     .get("is_vision")
