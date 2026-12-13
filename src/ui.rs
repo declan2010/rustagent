@@ -177,7 +177,11 @@ pub fn endpoint_panel(
 ) -> Vec<String> {
     let total = labels.len();
     let mut lines: Vec<String> = Vec::with_capacity(total + 2);
-    let title = format!("  ┌─ ENDPOINTS · {} profile{}", total, if total == 1 { "" } else { "s" });
+    let title = format!(
+        "  ┌─ ENDPOINTS · {} profile{}",
+        total,
+        if total == 1 { "" } else { "s" }
+    );
     lines.push(magenta_bold(&title));
     for (index, label) in labels.iter().enumerate() {
         let marker = if index == selected { "›" } else { " " };
@@ -421,6 +425,15 @@ pub fn stream_reasoning(chunk: &str) {
     let _ = stdout.flush();
 }
 
+/// Sets the terminal window/tab title (OSC 0). Used for live status that must
+/// not touch the transcript cursor: the footer cannot be redrawn while the
+/// transcript scrolls without desyncing Konsole.
+pub fn set_terminal_title(title: &str) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = write!(stdout, "\x1b]0;{title}\x07");
+    let _ = stdout.flush();
+}
+
 pub fn print_round_separator() {
     println!();
 }
@@ -476,6 +489,8 @@ pub struct AssistantBubble {
     line_content: String,
     pending_word: String,
     pending_whitespace: String,
+    /// The `/copy` tag for this response; zero renders no tag.
+    tag: usize,
     emit: Box<dyn FnMut(&str)>,
 }
 
@@ -502,6 +517,7 @@ impl AssistantBubble {
             line_content: String::new(),
             pending_word: String::new(),
             pending_whitespace: String::new(),
+            tag: 0,
             emit: Box::new(|fragment| {
                 use std::io::Write;
                 let mut stdout = std::io::stdout().lock();
@@ -509,6 +525,12 @@ impl AssistantBubble {
                 let _ = stdout.flush();
             }),
         }
+    }
+
+    /// Sets the `/copy` tag printed on the closing status line. Zero
+    /// (the default, used by the thinking frame) renders no tag.
+    pub fn set_tag(&mut self, tag: usize) {
+        self.tag = tag;
     }
 
     /// Test constructor that captures rows instead of printing them, with a
@@ -591,7 +613,11 @@ impl AssistantBubble {
         self.flush_word();
         self.finish_line();
         let footer_prefix = "╰─";
-        let footer_text = format!(" {status} ");
+        let footer_text = if self.tag > 0 {
+            format!(" {status} · #[{}] ", self.tag)
+        } else {
+            format!(" {status} ")
+        };
         let footer_fill = (self.live_content_width() + 4)
             .saturating_sub(
                 unicode_width::UnicodeWidthStr::width(footer_prefix)
@@ -932,12 +958,19 @@ pub fn print_help() {
     println!(
         "  {} {}",
         cyan_bold("/endpoint"),
-        pale("Switch endpoint profile (arrows or /endpoint <ollama|unsloth|1|2>)")
+        pale(
+            "Switch endpoint profile (arrows or /endpoint <ollama|unsloth|openrouter|cloudflare|ollama-cloud|1..5>)"
+        )
     );
     println!(
         "  {} {}",
         cyan_bold("/think    "),
         pale("Set thinking: /think <auto|off|on> (Ctrl+T cycles)")
+    );
+    println!(
+        "  {} {}",
+        cyan_bold("/copy     "),
+        pale("Copy a model response to the clipboard: /copy <#tag> (or blank for the latest; Ctrl+Y copies the latest)")
     );
     println!(
         "  {} {}",
@@ -1129,8 +1162,29 @@ mod assistant_bubble_tests {
         let content: Vec<&String> = rows.iter().filter(|row| row.contains("│")).collect();
         assert!(content.len() >= 2, "the long message wraps: {rows:?}");
         let footer = rows.last().expect("footer");
+        assert!(footer.contains("╰─ complete"), "footer: {rows:?}");        assert!(footer.contains("╯"));
+    }
+
+    #[test]
+    fn close_line_carries_the_copy_tag_when_set() {
+        let (mut bubble, rows) = captured_bubble("Model · test [#7]");
+        bubble.set_tag(7);
+        bubble.write("ok");
+        bubble.close("complete");
+        let rows = rows.borrow();
+        let footer = rows.last().expect("footer");
+        assert!(footer.contains("complete · #[7]"), "footer: {rows:?}");
+    }
+
+    #[test]
+    fn thinking_frame_closes_without_a_tag() {
+        let (mut bubble, rows) = captured_bubble("Thinking · test");
+        bubble.write("ok");
+        bubble.close("complete");
+        let rows = rows.borrow();
+        let footer = rows.last().expect("footer");
         assert!(footer.contains("╰─ complete"), "footer: {rows:?}");
-        assert!(footer.contains("╯"));
+        assert!(!footer.contains("#["), "footer: {rows:?}");
     }
 
     #[test]

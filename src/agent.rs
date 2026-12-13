@@ -607,7 +607,7 @@ impl Agent {
     ) {
         self.config.endpoint_profile = profile;
         self.config.endpoint = profile.chat_endpoint().to_string();
-        self.config.api_key = Some(profile.api_key().to_string());
+        self.config.api_key = crate::config::api_key_for(profile);
         self.config.model = model.to_string();
         self.config.ollama_think = think;
         // Do not carry the previous profile's window across endpoints: each
@@ -669,6 +669,7 @@ impl Agent {
     /// Ends the current turn: clears the running mode and shows Ready.
     fn ready(&mut self, footer: &Footer) {
         self.last_running_mode = self.running_mode.take();
+        crate::ui::set_terminal_title("rustagent");
         self.set_activity(footer, "Ready", self.last_rate);
     }
 
@@ -786,6 +787,69 @@ impl Agent {
 
     pub fn is_local_endpoint(&self) -> bool {
         is_local_endpoint(&self.config.endpoint)
+    }
+
+    /// Text-only assistant responses in conversation order. Tool-call rounds,
+    /// failed rounds, and empty-partials never count, so `[#n]` tags on the
+    /// bubbles and the `/copy` numbering always line up 1:1.
+    fn text_responses(messages: &[Message]) -> Vec<&Message> {
+        messages
+            .iter()
+            .filter(|message| {
+                message.role == "assistant"
+                    && message.tool_calls.is_none()
+                    && matches!(
+                        message.content.as_ref(),
+                        Some(serde_json::Value::String(text)) if !text.is_empty()
+                    )
+            })
+            .collect()
+    }
+
+    /// The number the next assistant response will carry in its bubble title
+    /// (`[#n]`): one past the already-collected text responses.
+    pub fn response_number(&self) -> usize {
+        Self::text_responses(&self.messages).len() + 1
+    }
+
+    /// Resolves a `/copy` request to the `(tag, text)` of one assistant
+    /// response. `None` picks the latest; `Some(n)` picks the nth. A number
+    /// outside the range falls back to the only response when exactly one
+    /// exists, and errors with the valid range otherwise.
+    pub fn pick_response(&self, selection: Option<usize>) -> Result<(usize, String), String> {
+        Self::pick_response_from(&self.messages, selection)
+    }
+
+    /// The message-level picker behind `pick_response`, free so tests can
+    /// run it against plain histories without building a whole Agent.
+    fn pick_response_from(
+        messages: &[Message],
+        selection: Option<usize>,
+    ) -> Result<(usize, String), String> {
+        const EMPTY: &str = "No model responses to copy yet.";
+        let responses = Self::text_responses(messages);
+        let index = match selection {
+            None => {
+                if responses.is_empty() {
+                    return Err(EMPTY.to_string());
+                }
+                responses.len() - 1
+            }
+            Some(n @ 1..) if n <= responses.len() => n - 1,
+            Some(_) if responses.is_empty() => return Err(EMPTY.to_string()),
+            Some(_) if responses.len() == 1 => 0,
+            Some(n) => {
+                return Err(format!(
+                    "No response #[{n}]; only 1..={} exist.",
+                    responses.len()
+                ))
+            }
+        };
+        let text = match responses[index].content.as_ref() {
+            Some(serde_json::Value::String(text)) => text.clone(),
+            _ => return Err("The selected response has no text to copy.".to_string()),
+        };
+        Ok((index + 1, text))
     }
 
     /// Derives context window and input modalities for a catalog entry, falling
@@ -1227,7 +1291,6 @@ impl Agent {
             }
             let sent_count = self.messages.len();
             let sent_system = self.system_tokens();
-            let hints = self.footer_hints();
             let mut streamed = String::new();
             let tracker = RefCell::new(GenerationRate::new());
             tracker.borrow_mut().begin();
@@ -1235,9 +1298,15 @@ impl Agent {
             // This round's assistant message streams into its own bubble
             // (MinAgent opens one per round and closes it with the stream
             // status; tool-call-only rounds never open it).
-            let bubble = std::rc::Rc::new(std::cell::RefCell::new(ui::AssistantBubble::new(
-                format!("Model · {}", self.client.model),
-            )));
+            // One tag per text round; the same number shows in the title and
+            // on the close line so a paragraph is identifiable everywhere.
+            let response_tag = self.response_number();
+            let assistant_bubble = ui::AssistantBubble::new(format!(
+                "Model · {} [#{}]",
+                self.client.model, response_tag
+            ));
+            let bubble = std::rc::Rc::new(std::cell::RefCell::new(assistant_bubble));
+            bubble.borrow_mut().set_tag(response_tag);
             {
                 let bubble_writer = std::rc::Rc::clone(&bubble);
                 self.markdown
@@ -1282,23 +1351,32 @@ impl Agent {
                     self.markdown.borrow_mut().write(chunk);
                     self.markdown.borrow_mut().flush();
                     tracker.borrow_mut().note_delta(chunk);
-                    streamed.push_str(chunk);
                     if footer.should_render() {
-                        let rate = tracker.borrow().live();
-                        footer.render(&self.footer_status("Model generating", rate), &hints);
+                        if let Some(rate) = tracker.borrow().live() {
+                            crate::ui::set_terminal_title(&format!(
+                                "rustagent · generating · {rate:.1} tok/s"
+                            ));
+                        }
                     }
+                    streamed.push_str(chunk);
                 };
+                let hide_reasoning = self.client.is_remote_endpoint();
                 let mut on_reasoning = |chunk: &str| {
-                    if thinking_closed.get() {
-                        ui::stream_reasoning(chunk);
-                        reasoning_open_line.set(reasoning_leaves_line_open(chunk));
-                    } else {
-                        thinking.borrow_mut().write(chunk);
+                    if !hide_reasoning {
+                        if thinking_closed.get() {
+                            ui::stream_reasoning(chunk);
+                            reasoning_open_line.set(reasoning_leaves_line_open(chunk));
+                        } else {
+                            thinking.borrow_mut().write(chunk);
+                        }
                     }
                     tracker.borrow_mut().note_delta(chunk);
                     if footer.should_render() {
-                        let rate = tracker.borrow().live();
-                        footer.render(&self.footer_status("Model generating", rate), &hints);
+                        if let Some(rate) = tracker.borrow().live() {
+                            crate::ui::set_terminal_title(&format!(
+                                "rustagent · thinking · {rate:.1} tok/s"
+                            ));
+                        }
                     }
                 };
                 let mut on_tool_call = |_name: &str| {
@@ -1320,15 +1398,13 @@ impl Agent {
                     &mut on_tool_call,
                 );
                 tokio::pin!(future);
-                let mut interval = tokio::time::interval(Duration::from_secs(1));
-                interval.tick().await;
+                // The footer is not redrawn while streaming: saving and
+                // restoring the cursor during transcript scrolls desyncs the
+                // layout on Konsole. The final state is rendered when the
+                // round ends.
                 let result = loop {
                     tokio::select! {
                         result = &mut future => break Some(result),
-                        _ = interval.tick() => {
-                            let rate = tracker.borrow().live().or(self.last_rate);
-                            footer.render(&self.footer_status("Model generating", rate), &hints);
-                        }
                         chunk = input::read_chunk(input) => {
                             if let Some((value, bulk, more)) = chunk {
                                 let event = session.feed(value, bulk, more);
@@ -1387,6 +1463,29 @@ impl Agent {
                                             ui::print_info(&ui::warning(
                                                 "· Ctrl+T only controls thinking with a local Ollama endpoint.",
                                             ));
+                                        }
+                                    }
+                                    // Printing a full-screen repaint mid-stream
+                                    // risks the same footer desync as Ctrl+T:
+                                    // the copy notice prints, but no redraw.
+                                    EditorEvent::CopyLastResponse => {
+                                        match self.pick_response(None) {
+                                            Ok((tag, text)) => {
+                                                match crate::clipboard::copy(&text) {
+                                                    Ok(backend) => ui::print_info(&ui::muted(
+                                                        &format!(
+                                                    "· Response [#{}] ({} chars) copied ({}).",
+                                                    tag,
+                                                    text.chars().count(),
+                                                    backend
+                                                ),
+                                                    )),
+                                                    Err(error) => ui::print_error(&format!(
+                                                        "Could not copy: {error}"
+                                                    )),
+                                                }
+                                            }
+                                            Err(message) => ui::print_error(&message),
                                         }
                                     }
                                     EditorEvent::None => {}
@@ -1735,6 +1834,75 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{FunctionCall, ToolCall};
+
+    #[test]
+    fn response_tags_count_only_text_responses() {
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("one"),
+            // Tool-only round: counts nothing.
+            Message::assistant(
+                None,
+                Some(vec![ToolCall {
+                    id: "c1".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "ls".into(),
+                        arguments: "{}".into(),
+                    },
+                }]),
+            ),
+            Message::tool("c1", "files"),
+            Message::assistant(Some(serde_json::json!("#1 here")), None),
+            Message::assistant(Some(serde_json::json!("")), None),
+            Message::user("two"),
+            Message::assistant(Some(serde_json::json!("#2 here")), None),
+        ];
+        assert_eq!(Agent::text_responses(&messages).len() + 1, 3);
+        assert_eq!(Agent::pick_response_from(&messages, Some(1)).unwrap().0, 1);
+        assert_eq!(Agent::pick_response_from(&messages, Some(2)).unwrap().0, 2);
+        assert_eq!(Agent::pick_response_from(&messages, None).unwrap().0, 2);
+    }
+
+    #[test]
+    fn copy_without_a_number_takes_the_latest_response() {
+        let messages = vec![
+            Message::user("q"),
+            Message::assistant(Some(serde_json::json!("first")), None),
+            Message::user("q2"),
+            Message::assistant(Some(serde_json::json!("second")), None),
+        ];
+        let (tag, text) = Agent::pick_response_from(&messages, None).unwrap();
+        assert_eq!((tag, text.as_str()), (2, "second"));
+        let (tag, text) = Agent::pick_response_from(&messages, Some(1)).unwrap();
+        assert_eq!((tag, text.as_str()), (1, "first"));
+    }
+
+    #[test]
+    fn invalid_copy_number_falls_back_when_only_one_response_exists() {
+        let messages = vec![
+            Message::user("q"),
+            Message::assistant(Some(serde_json::json!("the only one")), None),
+        ];
+        let (tag, text) = Agent::pick_response_from(&messages, Some(7)).unwrap();
+        assert_eq!((tag, text.as_str()), (1, "the only one"));
+
+        let both = [
+            messages,
+            vec![Message::assistant(Some(serde_json::json!("second")), None)],
+        ]
+        .concat();
+        let error = Agent::pick_response_from(&both, Some(7)).unwrap_err();
+        assert!(error.contains("#[7]") && error.contains("1..=2"));
+    }
+
+    #[test]
+    fn copy_with_no_responses_reports_it() {
+        let messages = vec![Message::system("sys")];
+        assert!(Agent::pick_response_from(&messages, None).is_err());
+        assert!(Agent::pick_response_from(&messages, Some(1)).is_err());
+    }
 
     #[test]
     fn budget_scales_with_window() {

@@ -25,6 +25,7 @@ use crate::ui;
 pub enum PromptAction {
     ToggleMode,
     CycleThink,
+    CopyLastResponse,
 }
 
 /// Result of a prompt-level key action: an optional new prompt label (Tab) and an
@@ -44,6 +45,7 @@ pub enum EditorEvent {
     Exit,
     ToggleMode,
     CycleThink,
+    CopyLastResponse,
 }
 
 impl EditorEvent {
@@ -167,6 +169,13 @@ impl LineEditor {
                     EditorEvent::None
                 } else {
                     EditorEvent::CycleThink
+                }
+            }
+            0x19 => {
+                if literal {
+                    EditorEvent::None
+                } else {
+                    EditorEvent::CopyLastResponse
                 }
             }
             0x7f | 0x08 => {
@@ -825,6 +834,22 @@ pub async fn read_prompt_line(
                 write!(stdout, "{prompt}{}", String::from_utf8_lossy(&buffer))?;
                 stdout.flush()?;
             }
+            0x19 => {
+                if paste_literal {
+                    write_paste(&mut buffer, &[value], &mut stdout, &mut paste_skip_lf)?;
+                    continue;
+                }
+                let result = on_action(PromptAction::CopyLastResponse);
+                write!(stdout, "\r\x1b[2K")?;
+                if let Some(notice) = result.notice {
+                    write!(stdout, "{notice}\n")?;
+                }
+                if let Some(new_prompt) = result.prompt {
+                    prompt = new_prompt;
+                }
+                write!(stdout, "{prompt}{}", String::from_utf8_lossy(&buffer))?;
+                stdout.flush()?;
+            }
             0x09 => {
                 if paste_literal {
                     write_paste(&mut buffer, &[value], &mut stdout, &mut paste_skip_lf)?;
@@ -1006,6 +1031,12 @@ mod tests {
         let mut editor = LineEditor::new();
         assert_eq!(editor.feed(0x09, false, false), EditorEvent::ToggleMode);
         assert_eq!(editor.feed(0x14, false, false), EditorEvent::CycleThink);
+        assert_eq!(
+            editor.feed(0x19, false, false),
+            EditorEvent::CopyLastResponse
+        );
+        // Paste-literal mode must hand the raw byte to the buffer instead.
+        assert_eq!(editor.feed(0x19, true, true), EditorEvent::None);
         assert_eq!(editor.feed(0x09, true, true), EditorEvent::None);
         assert_eq!(editor.buffer, "    ");
         assert_eq!(editor.feed(0x14, true, true), EditorEvent::None);

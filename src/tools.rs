@@ -1035,6 +1035,7 @@ async fn run_terminal(
                                         "· Thinking: {label} · applies to the next request."
                                     )));
                                 }
+                                EditorEvent::CopyLastResponse => {}
                                 EditorEvent::None => {}
                             }
                         }

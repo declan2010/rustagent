@@ -1,4 +1,5 @@
 mod agent;
+mod clipboard;
 mod config;
 mod context;
 mod footer;
@@ -72,7 +73,7 @@ async fn run() -> Result<()> {
         println!("  MCP_MODE             auto, ask, or off (default: off)");
         println!();
         println!(
-            "In an interactive terminal, Ctrl+T cycles the think states the selected model declares (off, plus its template levels) and Tab toggles Build/Plan mode."
+            "In an interactive terminal, Ctrl+T cycles the think states the selected model declares (off, plus its template levels) and Tab toggles Build/Plan mode. Ctrl+Y copies the latest model response to the clipboard (or use /copy <#tag>)."
         );
         return Ok(());
     }
@@ -173,6 +174,11 @@ async fn run() -> Result<()> {
                     cycle_think(&mut agent, &footer);
                     session
                         .note_agent_state(agent.selected_mode(), agent.config.ollama_think.clone());
+                    session.render(&footer);
+                    continue;
+                }
+                EditorEvent::CopyLastResponse => {
+                    handle_copy(&mut agent, None);
                     session.render(&footer);
                     continue;
                 }
@@ -368,6 +374,36 @@ fn on_prompt_action(
                 notice: Some(notice),
             }
         }
+        prompt::PromptAction::CopyLastResponse => {
+            handle_copy(agent, None);
+            prompt::PromptActionResult {
+                prompt: None,
+                notice: None, // handle_copy already printed the notice
+            }
+        }
+    }
+}
+
+/// `/copy [n]`: sends one assistant response (latest when `n` is absent) to
+/// the clipboard. Non-numeric or out-of-range numbers follow the same rule
+/// the agent's picker defines (single-response fallback, range error).
+fn handle_copy(agent: &Agent, selection: Option<&str>) {
+    let requested = match selection.map(|raw| raw.parse::<usize>()) {
+        None => None,
+        Some(Ok(n)) if n > 0 => Some(n),
+        _ => Some(usize::MAX), // invalid / missing / zero: picker rules apply
+    };
+    match agent.pick_response(requested) {
+        Ok((tag, text)) => match clipboard::copy(&text) {
+            Ok(backend) => ui::print_info(&format!(
+                "· Response [#{}] ({} chars) copied to the clipboard ({}).",
+                tag,
+                text.chars().count(),
+                backend
+            )),
+            Err(error) => ui::print_error(&format!("Could not copy: {error}")),
+        },
+        Err(message) => ui::print_error(&message),
     }
 }
 
@@ -427,6 +463,11 @@ async fn handle_input(
             println!();
             return false;
         }
+        "/copy" => {
+            handle_copy(agent, None);
+            println!();
+            return false;
+        }
         _ => {}
     }
     if let Some(selection) = input.strip_prefix("/think ") {
@@ -441,6 +482,11 @@ async fn handle_input(
     }
     if let Some(selection) = input.strip_prefix("/model ") {
         handle_model(agent, footer, Some(selection.trim()), stdin).await;
+        println!();
+        return false;
+    }
+    if let Some(selection) = input.strip_prefix("/copy ") {
+        handle_copy(agent, Some(selection.trim()));
         println!();
         return false;
     }
