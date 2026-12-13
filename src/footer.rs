@@ -343,11 +343,18 @@ impl Footer {
                             "\x1b[1;{row}r\x1b[{overflow}S\x1b[1;{bottom}r\x1b[{new_row};{column}H"
                         ));
                     } else {
-                        setup.push_str(&format!("\x1b[1;{bottom}r"));
+                        // DECSTBM homes the cursor, and the erase below jumps
+                        // the real cursor to the panel's top row. Park it back
+                        // inside the transcript region: with the cursor outside
+                        // the bottom margin, line feeds stop scrolling and
+                        // later transcript output paints in the footer's rows.
+                        setup.push_str(&format!("\x1b[1;{bottom}r\x1b[{row};{column}H"));
                     }
                 } else {
-                    // No cursor report available: restore without the scroll.
-                    setup.push_str(&format!("\x1b[1;{bottom}r"));
+                    // No cursor report available: restore without the scroll and
+                    // park the cursor on the last transcript row, inside the
+                    // region, for the same scrolling reason.
+                    setup.push_str(&format!("\x1b[1;{bottom}r\x1b[{bottom};1H"));
                 }
                 setup.push_str(&format!("\x1b[{top};1H\x1b[0m\x1b[J"));
                 write(&setup);

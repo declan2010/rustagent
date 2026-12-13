@@ -249,10 +249,7 @@ fn async_fd_stdin() -> Option<tokio::io::unix::AsyncFd<std::fs::File>> {
     // dup: there stdin and stdout are separate pipes, so the flag cannot
     // leak, and /dev/tty would be the wrong source anyway.
     let file = if std::io::stdin().is_terminal() {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .open("/dev/tty")
-            .ok()
+        std::fs::OpenOptions::new().read(true).open("/dev/tty").ok()
     } else {
         None
     };
