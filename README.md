@@ -10,9 +10,10 @@ release identifies itself on startup.
 
 This is **milestone 1** of the port: the core chat loop, streaming parsers, tool loop,
 workspace tools, permissions, manual compaction, the persistent bottom footer with a
-raw-mode line editor and message queueing, Ctrl+T think cycling, Esc interruption,
-gpt-oss action-tag parsing, and unit tests are in place. Skills, MCP, `/init`,
-and image input are not ported yet (see [Parity status](#parity-status)).
+raw-mode line editor and message queueing, Ctrl+T think cycling, Ctrl+Y response
+copying, Esc interruption, endpoint profiles, skills, MCP, gpt-oss action-tag parsing,
+and unit tests are in place. `/init` and image input are not ported yet
+(see [Parity status](#parity-status)).
 
 ## Build and run
 
@@ -132,10 +133,35 @@ auto-compaction budget all follow the effective window, and a muted notice
 explains the clamp at startup and after `/model` switches. Endpoints without
 the snapshot (cloud, non-Ollama) keep the configured value unchanged.
 
+### Endpoint profiles
+
+`/endpoint` (interactive selector with **↑/↓**, or `/endpoint <name|number>`) switches
+between profiles. Each profile keeps its own default model and think state persisted in
+`~/.config/rustagent/.env`:
+
+| # | Profile | Base URL | Transport | Key env |
+| --- | --- | --- | --- | --- |
+| 1 | `ollama` | `http://127.0.0.1:11434/v1` | OpenAI-compatible; native `/api/chat` when a think level is set | — |
+| 2 | `unsloth` | `http://127.0.0.1:8888/v1` | OpenAI-compatible (llama.cpp studio) | `RUSTAGENT_UNSLOTH_*` |
+| 3 | `openrouter` | remote | OpenAI-compatible | `RUSTAGENT_OPENROUTER_KEY` |
+| 4 | `cloudflare` | remote | OpenAI-compatible | `RUSTAGENT_CLOUDFLARE_KEY` |
+| 5 | `ollama-cloud` | remote | OpenAI-compatible | `RUSTAGENT_OLLAMA_CLOUD_KEY` |
+| 6 | `strata` | `http://127.0.0.1:8085/v1` | OpenAI-compatible (`rustingstrata serve`) | `RUSTAGENT_STRATA_*` |
+
+Per-profile overrides: `RUSTAGENT_<PROFILE>_MODEL` (default model) and
+`RUSTAGENT_<PROFILE>_THINK` (off/on/low/medium/high/auto where the backend supports it);
+`RUSTAGENT_ENDPOINT_PROFILE` stores the last selected profile. On Unsloth the thinking
+control maps to OpenAI-style `enable_thinking` / `reasoning_effort` fields, so `think`
+cycles work the same way as on Ollama.
+
 ### Commands
 
 - `/new` — start a new conversation
+- `/endpoint [profile]` — switch endpoint profile
 - `/model` — list models; `/model <number|name>` switches
+- `/think <auto|off|on|low|medium|high>` — set the think level (Ctrl+T cycles)
+- `/copy [n]` — copy a model response to the clipboard: the latest when
+  `n` is missing, the `[#n]` tagged one otherwise (Ctrl+Y copies the latest)
 - `/compact` — summarize earlier history and keep the checkpoint
 - `/help` — command list
 - `/exit` — quit
@@ -215,6 +241,13 @@ the snapshot (cloud, non-Ollama) keep the configured value unchanged.
   running terminal command, which is killed via `kill_on_drop`), prints
   "Response stopped. You can send a new message.", and returns to `Ready`. Typed-ahead
   keys pressed during a turn are preserved for the next prompt.
+- Response copying: every text response gets a `[#N]` tag on its bubble title and
+  close line; `/copy [n]` or **Ctrl+Y** at the prompt sends that text to the
+  system clipboard. Desktop tools are tried first (`wl-copy`, `xclip`, `xsel`)
+  and an `OSC 52` escape falls back when none is available (SSH/tmux-friendly).
+  Numbers that do not exist select the only response when exactly one exists,
+  and list the valid range otherwise. During a streaming turn Ctrl+Y copies the
+  last completed response instead of pausing the stream.
 
 ## Chat bubbles
 
@@ -224,10 +257,12 @@ Conversation turns render like MinAgent's chat bubbles:
   frame, teal content) — same title, wrap width (66 content columns), and
   padding as MinAgent's `printUserBubble`.
 - The model's streamed reply renders inside a left-aligned bubble per round
-  (cyan frame, navy background): a `╭─ Model · <name>` title, word-wrapped
-  markdown output, and a closing `╰─ complete`/`╰─ interrupted`/`╰─ incomplete`
-  status line. Rounds that carry only tool calls open no bubble and tool
-  results print between the frames.
+  (cyan frame, navy background): a `╭─ Model · <name> [#N]` title, word-wrapped
+  markdown output, and a closing `╰─ complete · #[N]`/`╰─ interrupted · #[N]`/
+  `╰─ incomplete · #[N]` status line. The `[#N]` tag identifies the response
+  for `/copy`: only rounds with text count, so tags always line up 1:1 with
+  what `/copy N` selects. Rounds that carry only tool calls open no bubble
+  and print no tag, and tool results render between the frames.
 - Reasoning streams into its own muted frame (`╭─ Thinking · <name>`) that
   wraps the thinking at word boundaries and closes with the round status —
   complete, interrupted, or incomplete — before the answer bubble opens.
@@ -319,6 +354,8 @@ to messages yet.
 | Manual `/compact` | Ported (simple checkpoint; no keep-recent cut tuning) |
 | Auto-compaction before the context limit | Ported (MinAgent budget + cut point) |
 | `/model` catalog, interactive selector, default persistence | Ported (footer panel with ↑/↓/Enter/Esc; prefix match; persists to `~/.config/rustagent/.env`) |
+| Endpoint profiles (`/endpoint`) | Ported (`ollama`, `unsloth`, `openrouter`, `cloudflare`, `ollama-cloud`, `strata`; per-profile model + think persistence) |
+| Response copy (`/copy`, Ctrl+Y, `[#N]` tags) | Ported (clipboard tools with OSC 52 fallback; latest/default and single-response fallbacks) |
 | Markdown terminal rendering | Partial: GFM tables are aligned with `│` borders and a bold header (ported from MinAgent); other Markdown stays raw |
 | Persistent footer / line editor / message queue | Ported (truecolor footer, raw-mode editor, queued prompts) |
 | Esc interruption | Ported (cancels streaming and terminal commands) |
@@ -335,12 +372,14 @@ to messages yet.
 cargo test
 ```
 
-64 unit tests cover config parsing, endpoint normalization, token estimates, the `t/s`
-meter, the footer (scroll-region rows, styled truncation, the processing clock),
-the raw-mode line editor and message queue, model-default persistence, compaction
-budget/cut point, SSE/NDJSON parsing, gpt-oss action-tag parsing, unique tool-call
-ids, tool validation, workspace operations, search, terminal execution, and a full
-streaming round trip against a mock HTTP server (no model required).
+149 unit tests cover config parsing, endpoint normalization and profiles, token
+estimates, the `t/s` meter, the footer (scroll-region rows, styled truncation, the
+processing clock), the raw-mode line editor and message queue, Ctrl+T/Ctrl+Y key
+events, response copy tagging and selection, clipboard encoding, model-default
+persistence, compaction budget/cut point, SSE/NDJSON parsing, gpt-oss action-tag
+parsing, unique tool-call ids, tool validation, workspace operations, search,
+terminal execution, and a full streaming round trip against a mock HTTP server
+(no model required).
 
 ## Troubleshooting
 
