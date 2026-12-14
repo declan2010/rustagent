@@ -860,8 +860,14 @@ impl<'a> StreamParser<'a> {
         if !self.finished && self.finish_reason.is_none() {
             bail!("[STREAM_ENDED] Endpoint stream ended before a complete response was received.");
         }
+        // Un turno sin texto visible (solo reasoning, un Esc a mitad de stream
+        // o un error de red) queda en el historial como mensaje vacío.
+        // `content: null` es válido para OpenAI y para Ollama local, pero
+        // ollama.com responde `400 invalid message content type: <nil>` y
+        // envenena todos los requests siguientes de la sesión. Un string vacío
+        // es aceptado por ambos, así que ese es el valor que se guarda.
         let content = if self.content.is_empty() {
-            Some(Value::Null)
+            Some(Value::String(String::new()))
         } else {
             Some(Value::String(self.content))
         };
