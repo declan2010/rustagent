@@ -558,7 +558,6 @@ async fn select_endpoint_interactive(
         EndpointProfile::Unsloth,
         EndpointProfile::OpenRouter,
         EndpointProfile::Cloudflare,
-        EndpointProfile::OllamaCloud,
     ];
     let current_index = profiles
         .iter()
