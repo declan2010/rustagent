@@ -1027,12 +1027,6 @@ fn split_balanced_objects(s: &str) -> Vec<Value> {
     out
 }
 
-/// True for Ollama local-catalog entries that are remote placeholders
-/// (the `-cloud` refs served by Ollama 0.40+, which run on ollama.com).
-fn is_cloud_placeholder(id: &str) -> bool {
-    id.ends_with("-cloud") || id.ends_with(":cloud")
-}
-
 /// Decodifica un nombre concatenado: busca descomponer `full` en `need`
 /// nombres de tools anunciados, en orden. Devuelve la primera que matchea.
 fn split_concat_name(full: &str, known: &[String], need: usize) -> Option<Vec<String>> {
@@ -1760,14 +1754,10 @@ impl Client {
             if id.is_empty() || id.chars().any(|character| character.is_control()) {
                 continue;
             }
-            // Endpoint 1 (Ollama local): las entradas -cloud no corren en el
-            // daemon local (son referencias remotas que viven en el perfil
-            // OllamaCloud, endpoint 5). En la lista local sobran.
-            if self.endpoint_profile == EndpointProfile::Ollama
-                && is_cloud_placeholder(id)
-            {
-                continue;
-            }
+            // Las entradas -cloud del catálogo local se muestran igual: el
+            // daemon las sirve proxeándolas a ollama.com con su credencial, y
+            // así la lista coincide con `ollama list`, que también las mezcla
+            // con los modelos locales.
             if !seen.insert(id.to_string()) {
                 continue;
             }
