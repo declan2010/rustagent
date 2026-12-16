@@ -36,20 +36,20 @@ pub enum EndpointProfile {
     Unsloth,
     OpenRouter,
     Cloudflare,
-    OllamaCloud,
+    OpenCodeGo,
 }
 
 impl EndpointProfile {
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim().to_lowercase().as_str() {
             "ollama" | "1" => Ok(Self::Ollama),
-            "unsloth" | "2" => Ok(Self::Unsloth),
-            "openrouter" | "3" => Ok(Self::OpenRouter),
-            "cloudflare" | "4" => Ok(Self::Cloudflare),
-            "ollama-cloud" | "ollama_cloud" | "ollamac" | "5" => Ok(Self::OllamaCloud),
-            "strata" | "6" => Ok(Self::StrataLocal),
+            "strata" | "2" => Ok(Self::StrataLocal),
+            "unsloth" | "3" => Ok(Self::Unsloth),
+            "openrouter" | "4" => Ok(Self::OpenRouter),
+            "opencode-go" | "oc-go" | "5" => Ok(Self::OpenCodeGo),
+            "cloudflare" | "6" => Ok(Self::Cloudflare),
             _ => bail!(
-                "Unknown endpoint profile `{value}`. Use ollama, unsloth, openrouter, cloudflare, ollama-cloud or strata."
+                "Unknown endpoint profile `{value}`. Use ollama, strata, unsloth, openrouter, opencode-go or cloudflare."
             ),
         }
     }
@@ -62,9 +62,10 @@ impl EndpointProfile {
             // The rustingstrata serve lives on :8085. Match it before the
             // Ollama fallback or "strata" paths would ride the local profile.
             Self::StrataLocal
-        } else if lower.contains("ollama.com") {
-            // Matches both the current host and the retired `api.ollama.com`.
-            Self::OllamaCloud
+        } else if lower.contains("opecode-") || lower.contains("opencode.ai") {
+            // OpenCode Go (opencode.ai/inference/go/...). Antes del fallback
+            // Ollama: "opencode.ai" no debe caer en el perfil local.
+            Self::OpenCodeGo
         } else if lower.contains("openrouter.ai") || lower.contains("openrouter") {
             Self::OpenRouter
         } else if lower.contains("cloudflare.com") || lower.contains("cloudflare") {
@@ -80,8 +81,8 @@ impl EndpointProfile {
             Self::Unsloth => "unsloth",
             Self::OpenRouter => "openrouter",
             Self::Cloudflare => "cloudflare",
-            Self::OllamaCloud => "ollama-cloud",
             Self::StrataLocal => "strata",
+            Self::OpenCodeGo => "opencode-go",
         }
     }
 
@@ -93,8 +94,8 @@ impl EndpointProfile {
             Self::Cloudflare => {
                 "https://api.cloudflare.com/client/v4/accounts/7f246735ad91a5e48bb06730471b671b/ai/v1"
             }
-            Self::OllamaCloud => "https://ollama.com/v1",
             Self::StrataLocal => "http://127.0.0.1:8085/v1",
+            Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
         }
     }
 
@@ -106,8 +107,8 @@ impl EndpointProfile {
             Self::Cloudflare => {
                 "https://api.cloudflare.com/client/v4/accounts/7f246735ad91a5e48bb06730471b671b/ai/v1/chat/completions"
             }
-            Self::OllamaCloud => "https://ollama.com/v1/chat/completions",
             Self::StrataLocal => "http://127.0.0.1:8085/v1/chat/completions",
+            Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1/chat/completions",
         }
     }
 
@@ -122,7 +123,8 @@ impl EndpointProfile {
         match self {
             Self::OpenRouter => "RUSTAGENT_OPENROUTER_KEY",
             Self::Cloudflare => "RUSTAGENT_CLOUDFLARE_KEY",
-            Self::OllamaCloud => "RUSTAGENT_OLLAMA_CLOUD_KEY",
+            // Clave compartida Zen + Go, canonical de openclaw.
+            Self::OpenCodeGo => "OPENCODE_API_KEY",
             _ => "OPENAI_API_KEY",
         }
     }
@@ -132,17 +134,20 @@ impl EndpointProfile {
     pub fn is_remote(self) -> bool {
         matches!(
             self,
-            Self::OpenRouter | Self::Cloudflare | Self::OllamaCloud
+            Self::OpenRouter | Self::Cloudflare | Self::OpenCodeGo
         )
     }
 
     pub fn default_think(self) -> Option<String> {
         match self {
             Self::Ollama => Some("low".to_string()),
-            Self::Unsloth | Self::OpenRouter | Self::Cloudflare | Self::OllamaCloud => None,
+            Self::Unsloth | Self::OpenRouter | Self::Cloudflare => None,
             // rustingstrata serve no soporta `think` de Ollama: el modo de
             // razonamiento lo maneja su propio template/draft.
             Self::StrataLocal => None,
+            // OpenCode Go: controles de razonamiento no confirmados; sin think
+            // de Ollama.
+            Self::OpenCodeGo => None,
         }
     }
 
@@ -152,9 +157,10 @@ impl EndpointProfile {
             Self::Unsloth => "bartowski/RadixArk_DaisyRose-27B-GGUF",
             Self::OpenRouter => "nvidia/nemotron-3-ultra-550b-a55b:free",
             Self::Cloudflare => "@cf/google/gemma-4-26b-a4b-it",
-            Self::OllamaCloud => "deepseek-v4.1-flash",
             // El id que rustingstrata serve anuncia en /v1/models.
             Self::StrataLocal => "Swift-Qwen4-35B-A3B-IQ2_S",
+            // El default que openclaw usa en su agente main.
+            Self::OpenCodeGo => "deepseek-v4.1-flash",
         }
     }
 
@@ -164,8 +170,8 @@ impl EndpointProfile {
             Self::Unsloth => "RUSTAGENT_UNSLOTH_MODEL",
             Self::OpenRouter => "RUSTAGENT_OPENROUTER_MODEL",
             Self::Cloudflare => "RUSTAGENT_CLOUDFLARE_MODEL",
-            Self::OllamaCloud => "RUSTAGENT_OLLAMA_CLOUD_MODEL",
             Self::StrataLocal => "RUSTAGENT_STRATA_MODEL",
+            Self::OpenCodeGo => "RUSTAGENT_OPENCODE_GO_MODEL",
         }
     }
 
@@ -175,8 +181,8 @@ impl EndpointProfile {
             Self::Unsloth => "RUSTAGENT_UNSLOTH_THINK",
             Self::OpenRouter => "RUSTAGENT_OPENROUTER_THINK",
             Self::Cloudflare => "RUSTAGENT_CLOUDFLARE_THINK",
-            Self::OllamaCloud => "RUSTAGENT_OLLAMA_CLOUD_THINK",
             Self::StrataLocal => "RUSTAGENT_STRATA_THINK",
+            Self::OpenCodeGo => "RUSTAGENT_OPENCODE_GO_THINK",
         }
     }
 }
@@ -635,8 +641,8 @@ pub fn load() -> Result<Config> {
             EndpointProfile::Unsloth
             | EndpointProfile::OpenRouter
             | EndpointProfile::Cloudflare
-            | EndpointProfile::OllamaCloud
-            | EndpointProfile::StrataLocal => {
+            | EndpointProfile::StrataLocal
+            | EndpointProfile::OpenCodeGo => {
                 let saved = env.get(endpoint_profile.think_env_key());
                 parse_ollama_think(saved)?
             }
@@ -948,20 +954,20 @@ mod tests {
             EndpointProfile::Cloudflare
         );
         assert_eq!(
-            EndpointProfile::parse("ollama-cloud").unwrap(),
-            EndpointProfile::OllamaCloud
-        );
-        assert_eq!(
             EndpointProfile::parse("3").unwrap(),
-            EndpointProfile::OpenRouter
+            EndpointProfile::Unsloth
         );
         assert_eq!(
             EndpointProfile::parse("4").unwrap(),
-            EndpointProfile::Cloudflare
+            EndpointProfile::OpenRouter
+        );
+        assert_eq!(
+            EndpointProfile::parse("2").unwrap(),
+            EndpointProfile::StrataLocal
         );
         assert_eq!(
             EndpointProfile::parse("5").unwrap(),
-            EndpointProfile::OllamaCloud
+            EndpointProfile::OpenCodeGo
         );
         assert_eq!(
             EndpointProfile::from_endpoint("https://openrouter.ai/api/v1/chat/completions"),
@@ -972,20 +978,12 @@ mod tests {
             EndpointProfile::Cloudflare
         );
         assert_eq!(
-            EndpointProfile::from_endpoint("https://api.ollama.com/v1/chat/completions"),
-            EndpointProfile::OllamaCloud
-        );
-        assert_eq!(
             EndpointProfile::OpenRouter.api_key_env(),
             "RUSTAGENT_OPENROUTER_KEY"
         );
         assert_eq!(
             EndpointProfile::Cloudflare.api_key_env(),
             "RUSTAGENT_CLOUDFLARE_KEY"
-        );
-        assert_eq!(
-            EndpointProfile::OllamaCloud.api_key_env(),
-            "RUSTAGENT_OLLAMA_CLOUD_KEY"
         );
         assert_eq!(EndpointProfile::Ollama.api_key_env(), "OPENAI_API_KEY");
         assert!(EndpointProfile::OpenRouter.is_remote());

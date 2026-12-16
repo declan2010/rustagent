@@ -247,6 +247,19 @@ fn models_endpoint(endpoint: &str) -> Option<String> {
     Some(format!("{base}/models"))
 }
 
+/// Token de sesión para OpenCode Go: 16 bytes de /dev/urandom en hex.
+/// Estable por proceso: el router de opencode.ai afinan cache y ruteo
+/// por conversación vía `x-opencode-session`.
+fn opencode_session_token() -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 16];
+    let mut f = std::fs::File::open("/dev/urandom").ok();
+    if let Some(f) = f.as_mut() {
+        let _ = f.read_exact(&mut buf);
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn parse_usage(value: &Value) -> Usage {
     Usage {
         prompt_tokens: value
@@ -1102,6 +1115,9 @@ pub struct Client {
     pub ollama_think: Option<String>,
     endpoint_profile: EndpointProfile,
     catalog_source: CatalogSource,
+    /// Id de sesión estable para OpenCode Go (`x-opencode-session`): el router
+    /// afina cache y ruteo por conversación; se genera una vez por proceso.
+    opencode_session: String,
     /// Context window used to set Ollama's `num_ctx` on the native `/api/chat`
     /// path so long conversations do not get truncated to Ollama's small default.
     pub context_window: u64,
@@ -1141,13 +1157,14 @@ impl Client {
             model: config.model.clone(),
             ollama_think: config.ollama_think.clone(),
             endpoint_profile: config.endpoint_profile,
+            opencode_session: opencode_session_token(),
             catalog_source: match config.endpoint_profile {
                 EndpointProfile::Ollama => CatalogSource::OpenAi,
                 EndpointProfile::Unsloth => CatalogSource::Unsloth,
                 EndpointProfile::OpenRouter => CatalogSource::OpenAi,
                 EndpointProfile::Cloudflare => CatalogSource::Static(CLOUDFLARE_MODELS),
-                EndpointProfile::OllamaCloud => CatalogSource::OpenAi,
                 EndpointProfile::StrataLocal => CatalogSource::OpenAi,
+                EndpointProfile::OpenCodeGo => CatalogSource::OpenAi,
             },
             context_window: config.context_window,
             recovery_seconds: config.recovery_seconds,
@@ -1180,8 +1197,8 @@ impl Client {
             EndpointProfile::Unsloth => CatalogSource::Unsloth,
             EndpointProfile::OpenRouter => CatalogSource::OpenAi,
             EndpointProfile::Cloudflare => CatalogSource::Static(CLOUDFLARE_MODELS),
-            EndpointProfile::OllamaCloud => CatalogSource::OpenAi,
             EndpointProfile::StrataLocal => CatalogSource::OpenAi,
+            EndpointProfile::OpenCodeGo => CatalogSource::OpenAi,
         };
         self.context_window = config.context_window;
         self.num_predict = config.num_predict;
@@ -1368,7 +1385,6 @@ impl Client {
             if self.endpoint_profile == EndpointProfile::Unsloth
                 || self.endpoint_profile == EndpointProfile::OpenRouter
                 || self.endpoint_profile == EndpointProfile::Cloudflare
-                || self.endpoint_profile == EndpointProfile::OllamaCloud
             {
                 // Already handled above (or unsupported on these providers).
                 let _ = think;
@@ -1536,6 +1552,13 @@ impl Client {
         let mut request = self.http.post(target).json(body);
         if let Some(api_key) = &self.api_key {
             request = request.bearer_auth(api_key);
+        }
+        // OpenCode Go exige identificarse: session id estable (afinina el
+        // ruteo/caching), y user agent propio, no el de la librería.
+        if self.endpoint_profile == EndpointProfile::OpenCodeGo {
+            request = request
+                .header("x-opencode-session", &self.opencode_session)
+                .header("user-agent", "rustagent/0.13.1");
         }
         let response = request.send().await.map_err(|error| {
             anyhow!("Could not connect to the OpenAI-compatible endpoint: {error}")

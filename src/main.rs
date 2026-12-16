@@ -557,6 +557,7 @@ async fn select_endpoint_interactive(
         EndpointProfile::StrataLocal,
         EndpointProfile::Unsloth,
         EndpointProfile::OpenRouter,
+        EndpointProfile::OpenCodeGo,
         EndpointProfile::Cloudflare,
     ];
     let current_index = profiles
@@ -656,13 +657,13 @@ async fn handle_endpoint(
     let raw = selection.unwrap_or("");
     let profile = match raw.parse::<usize>() {
         Ok(1) => EndpointProfile::Ollama,
-        Ok(2) => EndpointProfile::Unsloth,
-        Ok(3) => EndpointProfile::OpenRouter,
-        Ok(4) => EndpointProfile::Cloudflare,
-        Ok(5) => EndpointProfile::OllamaCloud,
+        Ok(2) => EndpointProfile::StrataLocal,
+        Ok(3) => EndpointProfile::Unsloth,
+        Ok(4) => EndpointProfile::OpenRouter,
+        Ok(5) => EndpointProfile::OpenCodeGo,
         Ok(_) => {
             ui::print_error(
-                "Endpoint number must be 1 (ollama), 2 (unsloth), 3 (openrouter), 4 (cloudflare) or 5 (ollama-cloud).",
+                "Endpoint number must be 1 (ollama), 2 (strata), 3 (unsloth), 4 (openrouter), 5 (opencode-go) or 6 (cloudflare).",
             );
             return;
         }
