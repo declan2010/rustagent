@@ -108,11 +108,11 @@ to the binary.
 | `OPENAI_API_KEY` | unset | Bearer token |
 | `OPENAI_MODEL` | required | Model identifier |
 | `OPENAI_CONTEXT_WINDOW` | `262144` | Context window cap; local Ollama models also clamp to their declared maximum |
-| `OPENAI_CONTEXT_WINDOW_CLOUD` | `0` | Context window used on cloud endpoints instead of the base one (`0` = same window everywhere). Cloud prefill runs server-side, so a bigger budget costs no local time |
+| `OPENAI_CONTEXT_WINDOW_CLOUD` | `0` | Fallback context window used on cloud endpoints instead of the base one (`0` = same window everywhere). When the provider's model catalog declares the model's window (e.g. OpenCode Go `limit.context`), the declared window is used as-is and this value only covers endpoints that declare nothing. Cloud prefill runs server-side, so a bigger budget costs no local time |
 | `OPENAI_TIMEOUT_MS` | `0` | Request timeout; `0` disables it |
 | `OPENAI_MAX_ROUNDS` | `32` | Tool rounds per message; when the budget is exhausted the model must wrap up in text (no tools), instead of the turn failing |
 | `OPENAI_RECOVERY_SECONDS` | `240` | Recovery window for unstable endpoints: an error that collapses the stream (a crashed Ollama runner) is retried with 5s/15s/30s waits and then 60s steps while the window lasts, instead of giving up during the model reload |
-| `OPENAI_NUM_PREDICT` | `4096` | Cap on generated tokens per response on the native Ollama path (`options.num_predict`, `0` = unbounded). Without it, a model that never stops streams forever: Ollama's context shift recycles the window and at iGPU decode speeds a runaway turn can burn hours |
+| `OPENAI_NUM_PREDICT` | `8192` | Cap on generated tokens per response (`max_tokens` on OpenAI-compatible endpoints, `options.num_predict` on the native Ollama path; `0` = unbounded). Without it, a model that never stops streams forever: Ollama's context shift recycles the window and at iGPU decode speeds a runaway turn can burn hours |
 | `OPENAI_OLLAMA_THINK` | unset | Enables native `/api/chat` with a think level |
 | `OPENAI_INPUT` | `text,image` | Input modalities; local Ollama models override them with their declared capabilities (`vision` → image, `audio` → audio) |
 | `TERMINAL_MODE` | `ask` | `auto`, `ask`, or `off`; `off` hides `run_terminal` |
@@ -142,17 +142,21 @@ between profiles. Each profile keeps its own default model and think state persi
 | # | Profile | Base URL | Transport | Key env |
 | --- | --- | --- | --- | --- |
 | 1 | `ollama` | `http://127.0.0.1:11434/v1` | OpenAI-compatible; native `/api/chat` when a think level is set | — |
-| 2 | `unsloth` | `http://127.0.0.1:8888/v1` | OpenAI-compatible (llama.cpp studio) | `RUSTAGENT_UNSLOTH_*` |
-| 3 | `openrouter` | remote | OpenAI-compatible | `RUSTAGENT_OPENROUTER_KEY` |
-| 4 | `cloudflare` | remote | OpenAI-compatible | `RUSTAGENT_CLOUDFLARE_KEY` |
-| 5 | `ollama-cloud` | remote | OpenAI-compatible | `RUSTAGENT_OLLAMA_CLOUD_KEY` |
-| 6 | `strata` | `http://127.0.0.1:8085/v1` | OpenAI-compatible (`rustingstrata serve`) | `RUSTAGENT_STRATA_*` |
+| 2 | `strata` | `http://127.0.0.1:8085/v1` | OpenAI-compatible (`rustingstrata serve`) | `RUSTAGENT_STRATA_*` |
+| 3 | `unsloth` | `http://127.0.0.1:8888/v1` | OpenAI-compatible (llama.cpp studio) | `RUSTAGENT_UNSLOTH_*` |
+| 4 | `openrouter` | remote | OpenAI-compatible | `RUSTAGENT_OPENROUTER_KEY` |
+| 5 | `opencode-go` | remote | OpenAI-compatible | `OPENCODE_API_KEY` |
+| 6 | `cloudflare` | remote | OpenAI-compatible | `RUSTAGENT_CLOUDFLARE_KEY` |
+| 7 | `magnitude` | `http://127.0.0.1:10100/inference/v1` | OpenAI-compatible (`magnitude serve`) | `RUSTAGENT_MAGNITUDE_*` |
 
 Per-profile overrides: `RUSTAGENT_<PROFILE>_MODEL` (default model) and
 `RUSTAGENT_<PROFILE>_THINK` (off/on/low/medium/high/auto where the backend supports it);
 `RUSTAGENT_ENDPOINT_PROFILE` stores the last selected profile. On Unsloth the thinking
 control maps to OpenAI-style `enable_thinking` / `reasoning_effort` fields, so `think`
-cycles work the same way as on Ollama.
+cycles work the same way as on Ollama. Magnitude maps thinking to `reasoning_effort`
+(`off` → `none`, `low` → `low`, `on`/`medium`/`high` → `high`, `xhigh` → `xhigh`); its
+server default is `high`, so the profile defaults to `false` (`none`) to keep the measured
+fast path. The Magnitude server (`magnitude serve`) must be running on port 10100.
 
 ### Commands
 
@@ -354,7 +358,7 @@ to messages yet.
 | Manual `/compact` | Ported (simple checkpoint; no keep-recent cut tuning) |
 | Auto-compaction before the context limit | Ported (MinAgent budget + cut point) |
 | `/model` catalog, interactive selector, default persistence | Ported (footer panel with ↑/↓/Enter/Esc; prefix match; persists to `~/.config/rustagent/.env`) |
-| Endpoint profiles (`/endpoint`) | Ported (`ollama`, `unsloth`, `openrouter`, `cloudflare`, `ollama-cloud`, `strata`; per-profile model + think persistence) |
+| Endpoint profiles (`/endpoint`) | Ported (`ollama`, `strata`, `unsloth`, `openrouter`, `opencode-go`, `cloudflare`, `magnitude`; per-profile model + think persistence) |
 | Response copy (`/copy`, Ctrl+Y, `[#N]` tags) | Ported (clipboard tools with OSC 52 fallback; latest/default and single-response fallbacks) |
 | Markdown terminal rendering | Partial: GFM tables are aligned with `│` borders and a bold header (ported from MinAgent); other Markdown stays raw |
 | Persistent footer / line editor / message queue | Ported (truecolor footer, raw-mode editor, queued prompts) |

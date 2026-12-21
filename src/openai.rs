@@ -23,7 +23,7 @@ const ENDPOINT_RECOVERY_STEP_MS: u64 = 60_000;
 pub const DEFAULT_ENDPOINT_RECOVERY_SECONDS: u64 = 240;
 /// Cap on generated tokens per native response (`OPENAI_NUM_PREDICT`,
 /// 0 = unbounded, matching the previous behaviour).
-pub const DEFAULT_NUM_PREDICT: u64 = 4096;
+pub const DEFAULT_NUM_PREDICT: u64 = 8192;
 
 /// Complete retry schedule for a recovery window: MinAgent's 5s/15s/30s
 /// openings followed by 60s steps while they still fit inside the window.
@@ -1165,6 +1165,7 @@ impl Client {
                 EndpointProfile::Cloudflare => CatalogSource::Static(CLOUDFLARE_MODELS),
                 EndpointProfile::StrataLocal => CatalogSource::OpenAi,
                 EndpointProfile::OpenCodeGo => CatalogSource::OpenAi,
+                EndpointProfile::Magnitude => CatalogSource::OpenAi,
             },
             context_window: config.context_window,
             recovery_seconds: config.recovery_seconds,
@@ -1199,6 +1200,7 @@ impl Client {
             EndpointProfile::Cloudflare => CatalogSource::Static(CLOUDFLARE_MODELS),
             EndpointProfile::StrataLocal => CatalogSource::OpenAi,
             EndpointProfile::OpenCodeGo => CatalogSource::OpenAi,
+            EndpointProfile::Magnitude => CatalogSource::OpenAi,
         };
         self.context_window = config.context_window;
         self.num_predict = config.num_predict;
@@ -1369,6 +1371,21 @@ impl Client {
                 }
             }
         }
+        if self.endpoint_profile == EndpointProfile::Magnitude {
+            // Magnitude expone `reasoning_effort` estilo OpenAI
+            // (none/low/high/xhigh; su default es high). Off se manda
+            // explícito como "none" para conservar la velocidad medida.
+            if let Some(think) = &self.ollama_think {
+                let effort = match think.as_str() {
+                    "false" | "none" => "none",
+                    "true" | "medium" | "high" => "high",
+                    "low" => "low",
+                    "xhigh" | "max" => "xhigh",
+                    _ => "none",
+                };
+                body["reasoning_effort"] = json!(effort);
+            }
+        }
         // OpenRouter takes OpenAI-style reasoning controls: `reasoning.effort`
         // (or `reasoning.enabled: false`) instead of Ollama's `think`.
         if self.endpoint_profile == EndpointProfile::OpenRouter {
@@ -1385,6 +1402,7 @@ impl Client {
             if self.endpoint_profile == EndpointProfile::Unsloth
                 || self.endpoint_profile == EndpointProfile::OpenRouter
                 || self.endpoint_profile == EndpointProfile::Cloudflare
+                || self.endpoint_profile == EndpointProfile::Magnitude
             {
                 // Already handled above (or unsupported on these providers).
                 let _ = think;
@@ -1790,7 +1808,9 @@ impl Client {
                 .or_else(|| entry.get("context_length").and_then(Value::as_u64))
                 .or_else(|| entry.get("max_position_embeddings").and_then(Value::as_u64))
                 // rustingstrata la anuncia en meta.n_ctx.
-                .or_else(|| entry.pointer("/meta/n_ctx").and_then(Value::as_u64));
+                .or_else(|| entry.pointer("/meta/n_ctx").and_then(Value::as_u64))
+                // OpenCode Go / catálogos models.dev la anuncian en limit.context.
+                .or_else(|| entry.pointer("/limit/context").and_then(Value::as_u64));
             let input_modalities = if unsloth {
                 let vision = entry
                     .get("is_vision")
@@ -3029,6 +3049,94 @@ mod tests {
         assert!(
             body.contains("\"reasoning\":{\"effort\":\"low\"}"),
             "expected reasoning.effort=low, got: {body}"
+        );
+        assert!(
+            !body.contains("\"enable_thinking\""),
+            "Unsloth control leaked: {body}"
+        );
+        assert!(!body.contains("\"think\""), "native think leaked: {body}");
+    }
+
+    #[tokio::test]
+    async fn magnitude_think_maps_to_reasoning_effort() {
+        use crate::config::PermissionMode;
+        use std::path::PathBuf;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let address = listener.local_addr().expect("mock address");
+        let bodies = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let server_bodies = std::sync::Arc::clone(&bodies);
+        let server = tokio::spawn(async move {
+            const BODY: &str =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+            loop {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let server_bodies = std::sync::Arc::clone(&server_bodies);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 16 * 1024];
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..count]).to_string();
+                    server_bodies.lock().await.push(
+                        request
+                            .split("\r\n\r\n")
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        BODY.len(),
+                        BODY
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let config = Config {
+            endpoint: format!("http://{address}/v1/chat/completions"),
+            endpoint_profile: crate::config::EndpointProfile::Magnitude,
+            api_key: Some("ollama".to_string()),
+            model: "local:src-iq2_s:b1badf6c0fc9".to_string(),
+            context_window: 65536,
+            timeout_ms: 5_000,
+            max_rounds: 32,
+            recovery_seconds: 240,
+            num_predict: 0,
+            config_files: String::new(),
+            ollama_think: Some("false".to_string()),
+            input_modalities: vec!["text".to_string()],
+            terminal_mode: PermissionMode::Off,
+            skills_mode: PermissionMode::Off,
+            mcp_mode: PermissionMode::Off,
+            root: PathBuf::from("."),
+            workspace_name: "test".to_string(),
+        };
+        let client = Client::new(&config).expect("client");
+        let mut text = String::new();
+        let mut on_text = |chunk: &str| text.push_str(chunk);
+        let mut on_reasoning = |_chunk: &str| {};
+        let mut on_tool_call = |_name: &str| {};
+        client
+            .complete(
+                &[Message::user("hi")],
+                None,
+                &mut on_text,
+                &mut on_reasoning,
+                &mut on_tool_call,
+            )
+            .await
+            .expect("completion");
+        let _ = server.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let body = bodies.lock().await.join("\n");
+        assert!(
+            body.contains("\"reasoning_effort\":\"none\""),
+            "expected reasoning_effort=none, got: {body}"
         );
         assert!(
             !body.contains("\"enable_thinking\""),

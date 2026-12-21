@@ -257,6 +257,28 @@ fn cycle_think(agent: &mut Agent, footer: &Footer) {
         )));
         return;
     }
+    if agent.config.endpoint_profile == EndpointProfile::Magnitude {
+        // Magnitude maps thinking to OpenAI-style `reasoning_effort`
+        // (none/low/high/xhigh; the server default is high).
+        let next = match agent.config.ollama_think.as_deref() {
+            None => Some("false".to_string()),
+            Some("false") => Some("low".to_string()),
+            Some("low") => Some("high".to_string()),
+            Some("high") => Some("xhigh".to_string()),
+            Some(_) => None,
+        };
+        agent.config.ollama_think = next.clone();
+        agent.client.ollama_think = next.clone();
+        if let Err(error) = config::persist_think(EndpointProfile::Magnitude, next.as_deref()) {
+            ui::print_error(&format!("· could not save thinking mode: {error}"));
+        }
+        agent.set_activity(footer, "Ready", agent.last_rate);
+        ui::print_info(&ui::warning(&format!(
+            "· Thinking: {} · applies to the next request.",
+            agent.think_label_string()
+        )));
+        return;
+    }
     if agent.config.endpoint_profile == EndpointProfile::Unsloth {
         // Unsloth takes enable_thinking/reasoning_effort on the OpenAI path.
         // Cycle auto -> off -> on -> auto so the load-time default stays reachable.
@@ -525,13 +547,15 @@ fn handle_think(agent: &mut Agent, footer: &Footer, selection: Option<&str>) {
         level
             if matches!(
                 profile,
-                EndpointProfile::Ollama | EndpointProfile::OpenRouter
+                EndpointProfile::Ollama
+                    | EndpointProfile::OpenRouter
+                    | EndpointProfile::Magnitude
             ) && matches!(level, "low" | "medium" | "high" | "xhigh" | "max") =>
         {
             Some(level.to_string())
         }
         _ => {
-            ui::print_error("Use /think <auto|off|low|medium|high>.");
+            ui::print_error("Use /think <auto|off|low|medium|high|xhigh>.");
             return;
         }
     };
@@ -559,6 +583,7 @@ async fn select_endpoint_interactive(
         EndpointProfile::OpenRouter,
         EndpointProfile::OpenCodeGo,
         EndpointProfile::Cloudflare,
+        EndpointProfile::Magnitude,
     ];
     let current_index = profiles
         .iter()
@@ -661,9 +686,11 @@ async fn handle_endpoint(
         Ok(3) => EndpointProfile::Unsloth,
         Ok(4) => EndpointProfile::OpenRouter,
         Ok(5) => EndpointProfile::OpenCodeGo,
+        Ok(6) => EndpointProfile::Cloudflare,
+        Ok(7) => EndpointProfile::Magnitude,
         Ok(_) => {
             ui::print_error(
-                "Endpoint number must be 1 (ollama), 2 (strata), 3 (unsloth), 4 (openrouter), 5 (opencode-go) or 6 (cloudflare).",
+                "Endpoint number must be 1 (ollama), 2 (strata), 3 (unsloth), 4 (openrouter), 5 (opencode-go), 6 (cloudflare) or 7 (magnitude).",
             );
             return;
         }
@@ -698,6 +725,11 @@ async fn handle_endpoint(
     agent.switch_endpoint(profile, &model, think.clone());
     if let Err(error) = config::persist_endpoint(profile, &model, think.as_deref()) {
         ui::print_error(&format!("· could not save endpoint profile: {error}"));
+    }
+    // Apply the destination's real context window: local snapshots can shrink
+    // it, cloud catalogs can declare their own (e.g. OpenCode Go limit.context).
+    if let Some(note) = agent.apply_effective_context_window().await {
+        println!("{}", ui::muted(&note));
     }
     session.note_agent_state(agent.selected_mode(), agent.config.ollama_think.clone());
     println!(

@@ -37,6 +37,7 @@ pub enum EndpointProfile {
     OpenRouter,
     Cloudflare,
     OpenCodeGo,
+    Magnitude,
 }
 
 impl EndpointProfile {
@@ -48,8 +49,9 @@ impl EndpointProfile {
             "openrouter" | "4" => Ok(Self::OpenRouter),
             "opencode-go" | "oc-go" | "5" => Ok(Self::OpenCodeGo),
             "cloudflare" | "6" => Ok(Self::Cloudflare),
+            "magnitude" | "mag" | "7" => Ok(Self::Magnitude),
             _ => bail!(
-                "Unknown endpoint profile `{value}`. Use ollama, strata, unsloth, openrouter, opencode-go or cloudflare."
+                "Unknown endpoint profile `{value}`. Use ollama, strata, unsloth, openrouter, opencode-go, cloudflare or magnitude."
             ),
         }
     }
@@ -62,6 +64,9 @@ impl EndpointProfile {
             // The rustingstrata serve lives on :8085. Match it before the
             // Ollama fallback or "strata" paths would ride the local profile.
             Self::StrataLocal
+        } else if lower.contains(":10100") || lower.contains("magnitude") {
+            // Magnitude serve listens on :10100 with an OpenAI-compatible API.
+            Self::Magnitude
         } else if lower.contains("opecode-") || lower.contains("opencode.ai") {
             // OpenCode Go (opencode.ai/inference/go/...). Antes del fallback
             // Ollama: "opencode.ai" no debe caer en el perfil local.
@@ -83,6 +88,7 @@ impl EndpointProfile {
             Self::Cloudflare => "cloudflare",
             Self::StrataLocal => "strata",
             Self::OpenCodeGo => "opencode-go",
+            Self::Magnitude => "magnitude",
         }
     }
 
@@ -96,6 +102,7 @@ impl EndpointProfile {
             }
             Self::StrataLocal => "http://127.0.0.1:8085/v1",
             Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
+            Self::Magnitude => "http://127.0.0.1:10100/inference/v1",
         }
     }
 
@@ -109,6 +116,7 @@ impl EndpointProfile {
             }
             Self::StrataLocal => "http://127.0.0.1:8085/v1/chat/completions",
             Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1/chat/completions",
+            Self::Magnitude => "http://127.0.0.1:10100/inference/v1/chat/completions",
         }
     }
 
@@ -148,6 +156,9 @@ impl EndpointProfile {
             // OpenCode Go: controles de razonamiento no confirmados; sin think
             // de Ollama.
             Self::OpenCodeGo => None,
+            // Magnitude defaults to reasoning_effort=high on the server; off
+            // keeps the measured fast path (~28 tok/s with DFlash2).
+            Self::Magnitude => Some("false".to_string()),
         }
     }
 
@@ -161,6 +172,8 @@ impl EndpointProfile {
             Self::StrataLocal => "Swift-Qwen4-35B-A3B-IQ2_S",
             // El default que openclaw usa en su agente main.
             Self::OpenCodeGo => "deepseek-v4.1-flash",
+            // Swift-Qwen4-35B-A3B IQ2_S with the DFlash2 drafter in Magnitude.
+            Self::Magnitude => "local:src-iq2_s:b1badf6c0fc9",
         }
     }
 
@@ -172,6 +185,7 @@ impl EndpointProfile {
             Self::Cloudflare => "RUSTAGENT_CLOUDFLARE_MODEL",
             Self::StrataLocal => "RUSTAGENT_STRATA_MODEL",
             Self::OpenCodeGo => "RUSTAGENT_OPENCODE_GO_MODEL",
+            Self::Magnitude => "RUSTAGENT_MAGNITUDE_MODEL",
         }
     }
 
@@ -183,6 +197,7 @@ impl EndpointProfile {
             Self::Cloudflare => "RUSTAGENT_CLOUDFLARE_THINK",
             Self::StrataLocal => "RUSTAGENT_STRATA_THINK",
             Self::OpenCodeGo => "RUSTAGENT_OPENCODE_GO_THINK",
+            Self::Magnitude => "RUSTAGENT_MAGNITUDE_THINK",
         }
     }
 }
@@ -289,6 +304,26 @@ fn resolve_window_for_endpoint(endpoint: &str, base: u64, cloud: u64) -> u64 {
     } else {
         base
     }
+}
+
+/// Base/cloud context windows as currently configured in the environment and
+/// `.env` files. Used when switching profiles so a cloud window never carries
+/// over into a local endpoint (and vice versa).
+pub fn context_windows() -> (u64, u64) {
+    let (env, _) = merged_env();
+    let base = non_negative_integer(
+        env.get("OPENAI_CONTEXT_WINDOW"),
+        "OPENAI_CONTEXT_WINDOW",
+        262_144,
+    )
+    .unwrap_or(262_144);
+    let cloud = non_negative_integer(
+        env.get("OPENAI_CONTEXT_WINDOW_CLOUD"),
+        "OPENAI_CONTEXT_WINDOW_CLOUD",
+        0,
+    )
+    .unwrap_or(0);
+    (base, cloud)
 }
 
 fn non_negative_integer(value: Option<&String>, name: &str, fallback: u64) -> Result<u64> {
@@ -642,7 +677,8 @@ pub fn load() -> Result<Config> {
             | EndpointProfile::OpenRouter
             | EndpointProfile::Cloudflare
             | EndpointProfile::StrataLocal
-            | EndpointProfile::OpenCodeGo => {
+            | EndpointProfile::OpenCodeGo
+            | EndpointProfile::Magnitude => {
                 let saved = env.get(endpoint_profile.think_env_key());
                 parse_ollama_think(saved)?
             }
@@ -788,7 +824,7 @@ mod tests {
 
     #[test]
     fn num_predict_defaults_to_a_generous_cap_zero_means_unbounded() {
-        // 4096 generated tokens let a model think and write a solid answer
+        // 8192 generated tokens let a model think and write a solid answer
         // while a runaway loop dies after minutes instead of streaming
         // forever: Ollama's context shift would otherwise recycle the window.
         assert_eq!(
@@ -798,16 +834,16 @@ mod tests {
                 crate::openai::DEFAULT_NUM_PREDICT
             )
             .unwrap(),
-            4096
+            8192
         );
         assert_eq!(
             non_negative_integer(
-                Some(&"8192".to_string()),
+                Some(&"16384".to_string()),
                 "OPENAI_NUM_PREDICT",
                 crate::openai::DEFAULT_NUM_PREDICT
             )
             .unwrap(),
-            8192
+            16384
         );
         // Explicit zero restores the previous unbounded behaviour.
         assert_eq!(
@@ -988,5 +1024,64 @@ mod tests {
         assert_eq!(EndpointProfile::Ollama.api_key_env(), "OPENAI_API_KEY");
         assert!(EndpointProfile::OpenRouter.is_remote());
         assert!(!EndpointProfile::Ollama.is_remote());
+    }
+
+    #[test]
+    fn magnitude_profile_parses_detects_and_uses_local_defaults() {
+        assert_eq!(
+            EndpointProfile::parse("magnitude").unwrap(),
+            EndpointProfile::Magnitude
+        );
+        assert_eq!(
+            EndpointProfile::parse("MAG").unwrap(),
+            EndpointProfile::Magnitude
+        );
+        assert_eq!(
+            EndpointProfile::parse("7").unwrap(),
+            EndpointProfile::Magnitude
+        );
+        assert_eq!(
+            EndpointProfile::from_endpoint(
+                "http://127.0.0.1:10100/inference/v1/chat/completions"
+            ),
+            EndpointProfile::Magnitude
+        );
+        assert_eq!(
+            EndpointProfile::from_endpoint("http://localhost:10100/inference/v1"),
+            EndpointProfile::Magnitude
+        );
+        assert_eq!(
+            EndpointProfile::Magnitude.as_str(),
+            "magnitude"
+        );
+        assert_eq!(
+            EndpointProfile::Magnitude.base_url(),
+            "http://127.0.0.1:10100/inference/v1"
+        );
+        assert_eq!(
+            EndpointProfile::Magnitude.chat_endpoint(),
+            "http://127.0.0.1:10100/inference/v1/chat/completions"
+        );
+        assert_eq!(
+            EndpointProfile::Magnitude.default_model(),
+            "local:src-iq2_s:b1badf6c0fc9"
+        );
+        assert_eq!(
+            EndpointProfile::Magnitude.default_think(),
+            Some("false".to_string())
+        );
+        assert_eq!(
+            EndpointProfile::Magnitude.model_env_key(),
+            "RUSTAGENT_MAGNITUDE_MODEL"
+        );
+        assert_eq!(
+            EndpointProfile::Magnitude.think_env_key(),
+            "RUSTAGENT_MAGNITUDE_THINK"
+        );
+        assert_eq!(
+            EndpointProfile::Magnitude.api_key_env(),
+            "OPENAI_API_KEY"
+        );
+        assert!(!EndpointProfile::Magnitude.is_remote());
     }
 }
