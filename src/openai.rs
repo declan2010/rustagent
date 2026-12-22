@@ -1795,6 +1795,9 @@ impl Client {
             if id.is_empty() || id.chars().any(|character| character.is_control()) {
                 continue;
             }
+            // Magnitude identifica los `local:` por el hash; usamos el alias
+            // legible en lugar del canónico `src-iq2_s`.
+            let id = crate::config::magnitude_model_alias(id);
             // Las entradas -cloud del catálogo local se muestran igual: el
             // daemon las sirve proxeándolas a ollama.com con su credencial, y
             // así la lista coincide con `ollama list`, que también las mezcla

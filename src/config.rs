@@ -2,6 +2,21 @@ use anyhow::{Result, anyhow, bail};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// Friendly local model ID for the Swift-Qwen4 IQ2_S copy served by Magnitude.
+/// Magnitude identifies local models by the trailing hash; the readable name
+/// part is decorative, so a nicer alias can be used in the UI and API calls.
+pub const MAGNITUDE_SWIFT_MODEL: &str = "local:swift-qwen4-iq2_s:b1badf6c0fc9";
+const MAGNITUDE_SWIFT_CANONICAL: &str = "local:src-iq2_s:b1badf6c0fc9";
+
+/// Maps Magnitude's canonical `Src` model ID to the friendlier alias (same hash).
+pub fn magnitude_model_alias(id: &str) -> &str {
+    if id == MAGNITUDE_SWIFT_CANONICAL {
+        MAGNITUDE_SWIFT_MODEL
+    } else {
+        id
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionMode {
     Auto,
@@ -173,7 +188,7 @@ impl EndpointProfile {
             // El default que openclaw usa en su agente main.
             Self::OpenCodeGo => "deepseek-v4.1-flash",
             // Swift-Qwen4-35B-A3B IQ2_S with the DFlash2 drafter in Magnitude.
-            Self::Magnitude => "local:src-iq2_s:b1badf6c0fc9",
+            Self::Magnitude => MAGNITUDE_SWIFT_MODEL,
         }
     }
 
@@ -1064,7 +1079,19 @@ mod tests {
         );
         assert_eq!(
             EndpointProfile::Magnitude.default_model(),
-            "local:src-iq2_s:b1badf6c0fc9"
+            MAGNITUDE_SWIFT_MODEL
+        );
+        assert_eq!(
+            MAGNITUDE_SWIFT_MODEL,
+            "local:swift-qwen4-iq2_s:b1badf6c0fc9"
+        );
+        assert_eq!(
+            magnitude_model_alias("local:src-iq2_s:b1badf6c0fc9"),
+            MAGNITUDE_SWIFT_MODEL
+        );
+        assert_eq!(
+            magnitude_model_alias("local:qwen4-35b-a3b-iq1_s:1daf4d31138b"),
+            "local:qwen4-35b-a3b-iq1_s:1daf4d31138b"
         );
         assert_eq!(
             EndpointProfile::Magnitude.default_think(),
