@@ -164,7 +164,40 @@ pub fn to_ollama_messages(messages: &[Message]) -> Vec<Value> {
                 mapped["role"] = json!("system");
             }
             if let Some(content) = &message.content {
-                if !content.is_string() && !content.is_array() && !content.is_null() {
+                if let Some(parts) = content.as_array() {
+                    // Native /api/chat carries images as a sibling `images`
+                    // array and text as a plain string content.
+                    let mut texts: Vec<String> = Vec::new();
+                    let mut images: Vec<String> = Vec::new();
+                    for part in parts {
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                    texts.push(text.to_string());
+                                }
+                            }
+                            Some("image_url") => {
+                                if let Some(url) = part
+                                    .pointer("/image_url/url")
+                                    .and_then(Value::as_str)
+                                {
+                                    let data = url
+                                        .split_once(";base64,")
+                                        .map(|(_, encoded)| encoded)
+                                        .unwrap_or(url);
+                                    images.push(data.to_string());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    mapped["content"] = Value::String(texts.join("\n"));
+                    if !images.is_empty() {
+                        mapped["images"] = Value::Array(
+                            images.into_iter().map(Value::String).collect(),
+                        );
+                    }
+                } else if !content.is_string() && !content.is_null() {
                     mapped["content"] = Value::String(content.to_string());
                 }
             }
@@ -1298,16 +1331,16 @@ impl Client {
         // runner can take minutes to become ready and must not delay the UI.
         if self.endpoint_profile == EndpointProfile::Ollama {
             let mut on_load = || {
-                crate::ui::print_info(&crate::ui::warning(&format!(
+                crate::notify::notice(&format!(
                     "· {} is not resident; loading it into Ollama…",
                     self.model
-                )))
+                ));
             };
             if let Err(error) = self.ensure_model_loaded(&self.model, &mut on_load).await {
-                crate::ui::print_info(&crate::ui::warning(&format!(
+                crate::notify::notice(&format!(
                     "· Could not preload {}: {error}",
                     self.model
-                )));
+                ));
             }
         }
         let unique_storage;
@@ -1423,10 +1456,10 @@ impl Client {
                         if let Ok(mut set) = self.thinking_disabled.lock() {
                             set.insert(self.model.clone());
                         }
-                        crate::ui::print_info(&crate::ui::warning(&format!(
+                        crate::notify::notice(&format!(
                             "· {} does not support thinking; continuing without it.",
                             self.model
-                        )));
+                        ));
                     } else {
                         body["think"] = match think.as_str() {
                             "false" => json!(false),
@@ -1520,10 +1553,10 @@ impl Client {
                         if let Ok(mut set) = self.thinking_disabled.lock() {
                             set.insert(self.model.clone());
                         }
-                        crate::ui::print_info(&crate::ui::warning(&format!(
+                        crate::notify::notice(&format!(
                             "· {} does not support thinking; continuing without it.",
                             self.model
-                        )));
+                        ));
                         continue;
                     }
                     let recovery_delays = endpoint_recovery_delays(self.recovery_seconds);
@@ -1543,12 +1576,12 @@ impl Client {
                     } else {
                         String::new()
                     };
-                    crate::ui::print_info(&crate::ui::warning(&format!(
+                    crate::notify::notice(&format!(
                         "· {kind} {target} ({}); retry {} in {}s{window}",
                         truncate(&error.to_string(), 70),
                         attempt + 1,
                         delay / 1000,
-                    )));
+                    ));
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     attempt += 1;
                 }
@@ -2127,10 +2160,10 @@ impl Client {
             .default_level
             .clone()
             .unwrap_or_else(|| "the template's default".to_string());
-        crate::ui::print_info(&crate::ui::warning(&format!(
+        crate::notify::notice(&format!(
             "· Ollama may ignore think levels for this native model; its template default '{}' applies if unmapped.",
             fallback
-        )));
+        ));
     }
 
     /// Short per-model annotations for the `/model` selector panel: models
@@ -2440,6 +2473,25 @@ mod tests {
         let messages = vec![assistant_with_calls(&["call_0"])];
         let mapped = to_ollama_messages(&messages);
         assert!(mapped[0]["tool_calls"][0]["function"]["arguments"].is_object());
+    }
+
+    #[test]
+    fn ollama_messages_move_image_parts_into_native_images() {
+        let image = crate::types::ImageInput {
+            mime: "image/jpeg".to_string(),
+            data_base64: "aGVsbG8=".to_string(),
+        };
+        let messages = vec![Message::user_with_images("what is this?", &[image])];
+        let mapped = to_ollama_messages(&messages);
+        assert_eq!(mapped[0]["content"], "what is this?");
+        assert_eq!(mapped[0]["images"][0], "aGVsbG8=");
+        assert!(mapped[0].get("image_url").is_none());
+        let raw = serde_json::to_value(&messages).unwrap();
+        assert_eq!(raw[0]["content"][1]["type"], "image_url");
+        assert_eq!(
+            raw[0]["content"][1]["image_url"]["url"],
+            "data:image/jpeg;base64,aGVsbG8="
+        );
     }
 
     #[test]

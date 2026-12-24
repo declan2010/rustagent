@@ -1,0 +1,23 @@
+[package]
+name = "rustagent"
+version.workspace = true
+edition.workspace = true
+description = "A Rust clone of MinAgent: a terminal coding agent for OpenAI-compatible and Ollama endpoints"
+
+[[bin]]
+name = "rustagent"
+path = "src/main.rs"
+
+[dependencies]
+rustagent-core = { path = "../rustagent-core" }
+anyhow.workspace = true
+async-trait = "0.1"
+libc.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+terminal_size.workspace = true
+tokio.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

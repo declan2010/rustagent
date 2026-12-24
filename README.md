@@ -12,8 +12,9 @@ This is **milestone 1** of the port: the core chat loop, streaming parsers, tool
 workspace tools, permissions, manual compaction, the persistent bottom footer with a
 raw-mode line editor and message queueing, Ctrl+T think cycling, Ctrl+Y response
 copying, Esc interruption, endpoint profiles, skills, MCP, gpt-oss action-tag parsing,
-and unit tests are in place. `/init` and image input are not ported yet
-(see [Parity status](#parity-status)).
+and unit tests are in place. `/init` is not ported yet; image attachments are
+supported through the separate desktop GUI (the terminal TUI remains text-only;
+see [Desktop GUI](#desktop-gui)).
 
 ## Build and run
 
@@ -77,6 +78,37 @@ Ollama's native `/api/chat` and is required for the Ctrl+T think-level cycle. Le
 it unset to use the OpenAI-compatible `/v1/chat/completions` path (needed for cloud
 endpoints without a native Ollama API). See [Configuration](#configuration) for the
 full variable list.
+
+### Desktop GUI
+
+RustAgent also ships a separate single-window desktop app that shares the exact
+same core (agent loop, model client, tools, MCP, skills, profiles, compaction) as
+the terminal TUI. The TUI is unchanged; the GUI is a dedicated window with no tabs
+and no browser chrome.
+
+```sh
+cargo build --release --workspace
+./target/release/rustagent-gui   # or: ./target/release/rustagent --gui
+```
+
+- **Shared core layout**: `crates/rustagent-core` (UI-agnostic agent/client/tools),
+  `crates/rustagent-tui` (the `rustagent` terminal binary), and
+  `crates/rustagent-gui` (Tauri desktop window: WebView2 on Windows, WebKitGTK on
+  Linux). The TUI and GUI implement the same `Frontend` trait in the core.
+- **Image attachments**: paste with `Ctrl+V` (reads the clipboard image through
+  `xclip`/`wl-paste`, so screenshots and copied images work), drag & drop image
+  files anywhere on the window, or use the attach button. Images are sent as
+  OpenAI-compatible `image_url` data URLs, or Ollama's native `images` array, and
+  require a model that declares `image` input (vision); text-only models such as the
+  Swift-Qwen4 IQ2_S Magnitude model refuse attachments with a clear notice.
+- **Launch rule**: `rustagent --gui` opens the desktop app; `rustagent --tui` (or
+  `RUSTAGENT_TUI=1`) forces the terminal UI. With no TTY and a graphical session
+  (`DISPLAY`/`WAYLAND_DISPLAY`) the `rustagent` launcher hands off to the GUI; any
+  terminal launch or piped/redirected stdin stays on the TUI.
+- **Workspace**: the desktop app uses the current directory as the workspace root;
+  set `RUSTAGENT_GUI_ROOT=/path/to/project` when launching it from an icon.
+- **Approvals**: gated tools (`TERMINAL_MODE=ask`, `SKILLS_MODE=ask`, `MCP_MODE=ask`)
+  show an in-window approval dialog with the same questions as the TUI footer.
 
 Notes:
 - Verified on Linux in this repo; macOS compiles on the same Unix paths but has not

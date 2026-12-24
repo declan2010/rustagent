@@ -1,0 +1,20 @@
+[package]
+name = "rustagent-gui"
+version.workspace = true
+edition.workspace = true
+description = "Single-window desktop frontend for RustAgent"
+
+[[bin]]
+name = "rustagent-gui"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+rustagent-core = { path = "../rustagent-core" }
+async-trait = "0.1"
+tauri = { version = "2", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "time"] }

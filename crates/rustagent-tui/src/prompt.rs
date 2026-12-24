@@ -16,10 +16,11 @@
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
 
-use crate::agent::{Mode, next_think_level};
+use rustagent_core::agent::{Mode, Steering, next_think_level};
 use crate::footer::Footer;
 use crate::input::{self, Input};
 use crate::ui;
+
 
 /// Which prompt-level key the user pressed (cooked fallback callback).
 pub enum PromptAction {
@@ -60,14 +61,6 @@ pub struct QueuedPrompt {
     pub text: String,
     pub mode: Mode,
     pub think: Option<String>,
-}
-
-/// Pending Tab/Ctrl+T changes made during a turn.
-#[derive(Debug, Default, Clone)]
-pub struct Steering {
-    pub mode: Option<Mode>,
-    /// `Some(None)` means "set thinking off/unset"; `None` means no change.
-    pub think: Option<Option<String>>,
 }
 
 const PASTE_END: &[u8] = b"\x1b[201~";
@@ -638,6 +631,7 @@ impl Session {
     }
 
     /// Switches the footer input to a `[y/N]` prompt for a terminal command.
+    #[allow(dead_code)]
     pub async fn read_approval(
         &mut self,
         input: &mut Input,

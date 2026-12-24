@@ -1,21 +1,17 @@
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::time::{Duration, Instant};
 
+use crate::clock::ProcessingClock;
 use crate::config::{Config, EndpointProfile, PermissionMode};
 use crate::context::{estimate_message_tokens, estimate_messages_tokens, estimate_text_tokens};
-use crate::footer::{Footer, ProcessingClock};
-use crate::genrate::{GenerationRate, format_tokens_per_second};
-use crate::input::{self, Input};
-use crate::markdown::MarkdownRenderer;
+use crate::frontend::{ApprovalKind, ApprovalRequest, Frontend, StatusSnapshot, ThinkStyle, TurnSignal};
+use crate::genrate::GenerationRate;
 use crate::mcp;
 use crate::openai::{Client, ModelEntry};
-use crate::prompt::{EditorEvent, Session, Steering};
 use crate::skills;
 use crate::tools::{self, ToolOutcome};
 use crate::types::{Message, Usage};
-use crate::ui;
 
 /// What the model sees when the per-turn tool-round budget is exhausted:
 /// the turn ends with a text-only wrap-up instead of a hard error,
@@ -66,13 +62,6 @@ impl Mode {
         match self {
             Self::Build => "Build",
             Self::Plan => "Plan",
-        }
-    }
-
-    pub fn color(self) -> (u8, u8, u8) {
-        match self {
-            Self::Build => ui::SUCCESS,
-            Self::Plan => ui::PLAN_ORANGE,
         }
     }
 
@@ -322,25 +311,17 @@ pub fn resolve_selection(catalog: &[ModelEntry], selection: &str) -> Result<Mode
     bail!("Model `{trimmed}` is not available on this endpoint. Use /model to list identifiers.");
 }
 
-fn dynamic_suffix(proc_time: Duration, rate: Option<f64>) -> String {
-    let mut parts = Vec::new();
-    if proc_time >= Duration::from_secs(1) {
-        parts.push(ui::muted(&format!(
-            "proc {}",
-            ui::format_elapsed(proc_time)
-        )));
+/// Thousands separator used in notices and status rows.
+fn format_number(value: u64) -> String {
+    let digits = value.to_string();
+    let mut output = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            output.push(',');
+        }
+        output.push(character);
     }
-    if let Some(rate) = format_tokens_per_second(rate) {
-        parts.push(ui::muted(&rate));
-    }
-    // Always report the running build at the tail of the status row, so the
-    // version stays visible even when the session header has scrolled away.
-    parts.push(ui::muted(&format!("v{}", env!("CARGO_PKG_VERSION"))));
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!("{}{}", ui::sep(), parts.join(&ui::sep()))
-    }
+    output
 }
 
 /// Effective context window for a catalog model: the model may lower the
@@ -386,13 +367,6 @@ fn compaction_budget(context_window: u64) -> (u64, u64) {
     (reserve, keep_recent)
 }
 
-/// Whether a reasoning chunk leaves the transcript line open (no trailing
-/// newline): the next print — the bubble title or a notice — must close it
-/// first, mirroring MinAgent's `reasoningOutput.close`.
-fn reasoning_leaves_line_open(chunk: &str) -> bool {
-    !chunk.is_empty() && !chunk.ends_with('\n')
-}
-
 /// Resolves the effective context window against what the model declares:
 /// the declared maximum clamps the configured window down (a model that only
 /// supports 32k never receives a 65k `num_ctx`), and a bigger declaration
@@ -405,16 +379,16 @@ fn resolve_context_window(base: u64, declared: Option<u64>) -> (u64, Option<Stri
     if declared < base {
         let note = format!(
             "· context window: {} tokens (model limit; configured {})",
-            ui::format_number(declared),
-            ui::format_number(base)
+            format_number(declared),
+            format_number(base)
         );
         return (declared, Some(note));
     }
     if declared > base {
         let note = format!(
             "· context window: {} tokens (model supports {}; capped by OPENAI_CONTEXT_WINDOW)",
-            ui::format_number(base),
-            ui::format_number(declared)
+            format_number(base),
+            format_number(declared)
         );
         return (base, Some(note));
     }
@@ -492,7 +466,7 @@ pub(crate) fn is_local_endpoint(endpoint: &str) -> bool {
 /// selected model declares its own think states (from its `/api/show`
 /// snapshot), `allowed` replaces the generic cycle so only states the model
 /// actually supports are offered.
-pub(crate) fn next_think_level(
+pub fn next_think_level(
     current: Option<&str>,
     allowed: Option<&[String]>,
 ) -> Option<String> {
@@ -511,6 +485,14 @@ pub(crate) fn next_think_level(
                 .unwrap_or_else(|| "false".to_string()),
         ),
     }
+}
+
+/// Steering changes captured while a turn was running and applied once it
+/// ends (Tab/Ctrl+T pressed mid-stream).
+#[derive(Clone, Debug, Default)]
+pub struct Steering {
+    pub mode: Option<Mode>,
+    pub think: Option<Option<String>>,
 }
 
 pub struct Agent {
@@ -536,7 +518,7 @@ pub struct Agent {
     running_mode: Option<Mode>,
     last_running_mode: Option<Mode>,
     compacted_summary: String,
-    markdown: RefCell<MarkdownRenderer>,
+    pending_steering: RefCell<Steering>,
 }
 
 impl Agent {
@@ -606,7 +588,7 @@ impl Agent {
             running_mode: None,
             last_running_mode: None,
             compacted_summary: String::new(),
-            markdown: RefCell::new(MarkdownRenderer::new()),
+            pending_steering: RefCell::new(Steering::default()),
         })
     }
 
@@ -661,11 +643,11 @@ impl Agent {
     }
 
     /// Tab handler: toggles Build/Plan and refreshes the system prompt + usage.
-    pub fn toggle_mode(&mut self, footer: &Footer) {
+    pub fn toggle_mode(&mut self, ui: &dyn Frontend) {
         let next = self.selected_mode().toggle();
         self.selected_mode.set(next);
         self.refresh_mode_context();
-        self.set_activity(footer, "Ready", self.last_rate);
+        self.set_activity(ui, "Ready", self.last_rate);
     }
 
     /// The single system message: base prompt for the effective mode plus any
@@ -694,16 +676,17 @@ impl Agent {
     }
 
     /// Ends the current turn: clears the running mode and shows Ready.
-    fn ready(&mut self, footer: &Footer) {
+    fn ready(&mut self, ui: &dyn Frontend) {
         self.last_running_mode = self.running_mode.take();
-        crate::ui::set_terminal_title("rustagent");
-        self.set_activity(footer, "Ready", self.last_rate);
+        ui.set_title("rustagent");
+        self.set_activity(ui, "Ready", self.last_rate);
     }
 
     /// Applies Tab/Ctrl+T changes captured while a turn was running. When the
     /// mode changed, the system prompt and usage tracking are rebuilt for the
     /// next request, matching MinAgent's `refreshModeContext`.
-    pub fn apply_steering(&mut self, footer: &Footer, steering: &Steering) {
+    pub fn apply_steering(&mut self, ui: &dyn Frontend, steering: &Steering) {
+        *self.pending_steering.borrow_mut() = Steering::default();
         let completed = self.last_running_mode.take();
         if let Some(mode) = steering.mode {
             self.selected_mode.set(mode);
@@ -715,12 +698,18 @@ impl Agent {
         if completed.is_some() && completed != Some(self.selected_mode()) {
             self.refresh_mode_context();
         }
-        self.set_activity(footer, "Ready", self.last_rate);
+        self.set_activity(ui, "Ready", self.last_rate);
+    }
+
+    /// Steering captured by the core during a turn (used by frontends that do
+    /// not keep their own steering snapshot).
+    pub fn take_steering(&self) -> Steering {
+        std::mem::take(&mut *self.pending_steering.borrow_mut())
     }
 
     /// Starts a queued prompt with the mode and think level captured when it was
     /// typed. A mode change rebuilds the system prompt before the request.
-    pub fn apply_queued(&mut self, footer: &Footer, mode: Mode, think: Option<String>) {
+    pub fn apply_queued(&mut self, ui: &dyn Frontend, mode: Mode, think: Option<String>) {
         let changed = self.selected_mode() != mode;
         self.selected_mode.set(mode);
         self.config.ollama_think = think.clone();
@@ -728,7 +717,7 @@ impl Agent {
         if changed {
             self.refresh_mode_context();
         }
-        self.set_activity(footer, "Ready", self.last_rate);
+        self.set_activity(ui, "Ready", self.last_rate);
     }
 
     /// Closes every connected MCP server (graceful stdio shutdown, HTTP
@@ -803,7 +792,7 @@ impl Agent {
             self.client.context_window = declared;
             return Some(format!(
                 "· context window: {} tokens (declared by {})",
-                ui::format_number(declared),
+                format_number(declared),
                 self.config.model
             ));
         }
@@ -997,35 +986,30 @@ impl Agent {
         (used, used as f64 / window as f64 * 100.0)
     }
 
-    fn think_segment(&self) -> Option<String> {
+    /// Local-endpoint thinking indicator for the status row: the plain label
+    /// plus the style class the frontend maps to its palette.
+    fn think_indicator(&self) -> (Option<String>, ThinkStyle) {
         if !is_local_endpoint(&self.config.endpoint) {
-            return None;
+            return (None, ThinkStyle::Auto);
         }
-        let (label, color): (String, fn(&str) -> String) = match self.config.ollama_think.as_deref()
-        {
-            None => ("think auto".to_string(), ui::muted),
-            Some("false") => ("think off".to_string(), ui::success_bold),
-            Some(state) => {
-                // Reflect what the next request actually does for this model:
-                // a non-thinking model runs off regardless of the configured
-                // level, and a level the template does not declare behaves as
-                // plain "on" (Ollama enables thinking; its own template
-                // default effort applies). Unknown snapshots keep the raw level.
-                match self.client.cached_think_info(&self.config.model) {
-                    Some(info) if !info.has_thinking => ("think off".to_string(), ui::success_bold),
-                    Some(info) if !info.levels.is_empty() => {
-                        if info.levels.iter().any(|declared| declared == state) {
-                            (format!("think {state}"), ui::warning_bold)
-                        } else {
-                            ("think on".to_string(), ui::warning_bold)
-                        }
-                    }
-                    Some(_) => ("think on".to_string(), ui::warning_bold),
-                    None => (format!("think {state}"), ui::warning_bold),
+        match self.config.ollama_think.as_deref() {
+            None => (Some("think auto".to_string()), ThinkStyle::Auto),
+            Some("false") => (Some("think off".to_string()), ThinkStyle::Off),
+            Some(state) => match self.client.cached_think_info(&self.config.model) {
+                Some(info) if !info.has_thinking => {
+                    (Some("think off".to_string()), ThinkStyle::Off)
                 }
-            }
-        };
-        Some(color(&label))
+                Some(info) if !info.levels.is_empty() => {
+                    if info.levels.iter().any(|declared| declared == state) {
+                        (Some(format!("think {state}")), ThinkStyle::On)
+                    } else {
+                        (Some("think on".to_string()), ThinkStyle::On)
+                    }
+                }
+                Some(_) => (Some("think on".to_string()), ThinkStyle::On),
+                None => (Some(format!("think {state}")), ThinkStyle::On),
+            },
+        }
     }
 
     pub fn think_label_string(&self) -> String {
@@ -1046,133 +1030,54 @@ impl Agent {
             .map(|info| info.cycle())
     }
 
-    fn status_prefix(&self, activity: &str) -> String {
+    /// Snapshot of everything a frontend needs to draw the status/footer row.
+    pub fn status_snapshot(&self, activity: &str, rate: Option<f64>) -> StatusSnapshot {
         let (used, percent) = self.context_usage();
         let window = self.config.context_window.max(1);
-        let context_color: fn(&str) -> String = if percent >= 90.0 {
-            ui::error_color
-        } else if percent >= 75.0 {
-            ui::warning
+        let (think, think_style) = self.think_indicator();
+        let running_mode = if self.running_mode.is_some()
+            && self.running_mode != Some(self.selected_mode())
+        {
+            self.running_mode
         } else {
-            ui::cyan
+            None
         };
-        let activity_color: fn(&str) -> String = if activity == "Ready" {
-            ui::success_bold
-        } else if activity == "Approval needed" {
-            ui::warning_bold
-        } else {
-            ui::cyan_bold
-        };
-
-        let mut parts = Vec::new();
-        if self.running_mode.is_some() && self.running_mode != Some(self.selected_mode()) {
-            parts.push(ui::cyan(&format!(
-                "Running: {}",
-                self.running_mode.unwrap().as_str()
-            )));
-        }
-        parts.push(ui::magenta_bold(&self.client.model));
-        if let Some(think) = self.think_segment() {
-            parts.push(think);
-        }
-        parts.push(format!(
-            "{}{}",
-            ui::pale_bold(&ui::format_number(used)),
-            ui::muted(&format!("/{} tokens", ui::format_number(window)))
-        ));
-        parts.push(context_color(&format!(
-            "{percent:.1}% {}",
-            ui::usage_meter(percent, 10)
-        )));
-        parts.push(activity_color(activity));
-        parts.join(&ui::sep())
-    }
-
-    pub fn footer_status(&self, activity: &str, rate: Option<f64>) -> String {
-        format!(
-            "{}{}",
-            self.status_prefix(activity),
-            dynamic_suffix(self.clock.elapsed(), rate)
-        )
-    }
-
-    fn footer_hints(&self) -> String {
-        let path = self.config.root.display().to_string();
-        let local = is_local_endpoint(&self.config.endpoint);
-        let keys_plain = if local {
-            "Tab mode  Ctrl+T think  / commands  Esc stop"
-        } else {
-            "Tab mode  / commands  Esc stop"
-        };
-        let keys_styled = if local {
-            format!(
-                "{} {}  {} {}  {} {}  {} {}",
-                ui::warning_bold("Tab"),
-                ui::muted("mode"),
-                ui::cyan_bold("Ctrl+T"),
-                ui::muted("think"),
-                ui::magenta_bold("/"),
-                ui::muted("commands"),
-                ui::warning_bold("Esc"),
-                ui::muted("stop")
-            )
-        } else {
-            format!(
-                "{} {}  {} {}  {} {}",
-                ui::warning_bold("Tab"),
-                ui::muted("mode"),
-                ui::magenta_bold("/"),
-                ui::muted("commands"),
-                ui::warning_bold("Esc"),
-                ui::muted("stop")
-            )
-        };
-        let keys_width = unicode_width::UnicodeWidthStr::width(keys_plain);
-        let path_width = unicode_width::UnicodeWidthStr::width(path.as_str());
-        let columns = ui::terminal_columns();
-        if keys_width + 2 + path_width <= columns {
-            format!("{keys_styled}  {}", ui::yellow(&path))
-        } else {
-            let budget = columns.saturating_sub(1);
-            let mut tail: Vec<char> = Vec::new();
-            let mut width = 0;
-            for character in path.chars().rev() {
-                let character_width =
-                    unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
-                if width + character_width > budget {
-                    break;
-                }
-                tail.push(character);
-                width += character_width;
-            }
-            tail.reverse();
-            ui::yellow(&format!("…{}", tail.into_iter().collect::<String>()))
+        StatusSnapshot {
+            activity: activity.to_string(),
+            running_mode,
+            model: self.client.model.clone(),
+            think,
+            think_style,
+            used_tokens: used,
+            window_tokens: window,
+            percent,
+            elapsed: self.clock.elapsed(),
+            rate,
+            root: self.config.root.clone(),
+            local_endpoint: is_local_endpoint(&self.config.endpoint),
+            version: env!("CARGO_PKG_VERSION"),
         }
     }
 
-    pub fn set_activity(&self, footer: &Footer, activity: &str, rate: Option<f64>) {
+    pub fn set_activity(&self, ui: &dyn Frontend, activity: &str, rate: Option<f64>) {
         if matches!(activity, "Ready" | "Select model" | "Approval needed") {
             self.clock.pause();
         } else {
             self.clock.start();
         }
-        footer.note(&self.footer_status(activity, rate), &self.footer_hints());
+        ui.status(&self.status_snapshot(activity, rate));
     }
 
-    pub fn render_ready(&self, footer: &Footer) {
-        self.set_activity(footer, "Ready", self.last_rate);
+    pub fn render_ready(&self, ui: &dyn Frontend) {
+        self.set_activity(ui, "Ready", self.last_rate);
     }
 
     async fn generate_compaction_summary(
         &mut self,
         transcript: &str,
-        footer: &Footer,
+        ui: &dyn Frontend,
     ) -> Result<String> {
-        self.set_activity(footer, "Model summarizing", self.last_rate);
-        let prefix = self.status_prefix("Model summarizing");
-        let hints = self.footer_hints();
-        let proc_base = self.clock.elapsed();
-        let started = Instant::now();
+        self.set_activity(ui, "Model summarizing", self.last_rate);
         let mut summary = String::new();
         let request = vec![
             Message::system(SUMMARY_INSTRUCTIONS),
@@ -1181,16 +1086,8 @@ impl Agent {
         {
             let mut on_text = |chunk: &str| {
                 summary.push_str(chunk);
-                ui::stream_text(chunk);
-                if footer.should_render() {
-                    footer.render(
-                        &format!(
-                            "{prefix}{}",
-                            dynamic_suffix(proc_base + started.elapsed(), None)
-                        ),
-                        &hints,
-                    );
-                }
+                ui.summary_delta(chunk);
+                ui.summary_tick(&self.status_snapshot("Model summarizing", self.last_rate));
             };
             let mut on_reasoning = |_chunk: &str| {};
             let mut on_tool_call = |_name: &str| {};
@@ -1206,13 +1103,13 @@ impl Agent {
                 .await;
             if let Err(error) = result {
                 if !summary.is_empty() && !summary.ends_with('\n') {
-                    println!();
+                    ui.summary_finished();
                 }
-                self.set_activity(footer, "Ready", self.last_rate);
+                self.set_activity(ui, "Ready", self.last_rate);
                 return Err(error);
             }
         }
-        println!();
+        ui.summary_finished();
         Ok(summary)
     }
 
@@ -1222,29 +1119,29 @@ impl Agent {
         build_compaction_transcript(messages, &self.compacted_summary)
     }
 
-    pub async fn compact(&mut self, footer: &Footer) -> Result<(u64, u64)> {
+    pub async fn compact(&mut self, ui: &dyn Frontend) -> Result<(u64, u64)> {
         if self.messages.len() <= 1 {
             bail!("There is no conversation to compact.");
         }
         let before = self.estimated_tokens();
         let transcript = self.compaction_transcript(&self.messages[1..]);
 
-        self.set_activity(footer, "Compacting context", self.last_rate);
+        self.set_activity(ui, "Compacting context", self.last_rate);
         let summary = self
-            .generate_compaction_summary(&transcript, footer)
+            .generate_compaction_summary(&transcript, ui)
             .await?;
         self.compacted_summary = summary;
         let system_prompt = self.system_prompt();
         self.messages = vec![Message::system(system_prompt)];
         self.reset_usage_tracking();
-        self.set_activity(footer, "Ready", self.last_rate);
+        self.set_activity(ui, "Ready", self.last_rate);
         Ok((before, self.estimated_tokens()))
     }
 
     /// Auto-compacts before a model request when usage crosses the threshold,
     /// matching MinAgent's `compactAutomaticallyIfNeeded`. Summarizes earlier
     /// history and keeps the recent `keep_recent` tokens verbatim.
-    async fn compact_automatically_if_needed(&mut self, footer: &Footer) -> Result<()> {
+    async fn compact_automatically_if_needed(&mut self, ui: &dyn Frontend) -> Result<()> {
         let (reserve, keep_recent) = compaction_budget(self.config.context_window);
         let threshold = self.config.context_window.saturating_sub(reserve);
         let estimated = self.context_usage().0;
@@ -1256,8 +1153,8 @@ impl Agent {
         if fixed_context_tokens >= threshold {
             bail!(
                 "Fixed context (system prompt, tool schemas), about {} tokens, exceeds the automatic compaction budget of {} tokens. Try to increase OPENAI_CONTEXT_WINDOW or set TERMINAL_MODE=off.",
-                ui::format_number(fixed_context_tokens),
-                ui::format_number(threshold)
+                format_number(fixed_context_tokens),
+                format_number(threshold)
             );
         }
         if estimated <= threshold {
@@ -1271,19 +1168,12 @@ impl Agent {
                 "The current request and recent conversation exceed the compaction threshold; send a shorter request or reduce the retained conversation."
             );
         }
-        println!();
-        println!(
-            "{}",
-            ui::magenta_bold(&format!(
-                "Automatic compaction · ~{} tokens",
-                ui::format_number(estimated)
-            ))
-        );
-        println!("{}", ui::muted("Summarizing earlier history."));
+        ui.blank_line();
+        ui.compaction_started(estimated);
         let transcript = self.compaction_transcript(&conversation[..cut_index]);
-        self.set_activity(footer, "Compacting context", self.last_rate);
+        self.set_activity(ui, "Compacting context", self.last_rate);
         let summary = self
-            .generate_compaction_summary(&transcript, footer)
+            .generate_compaction_summary(&transcript, ui)
             .await?;
         self.compacted_summary = summary;
         let system_prompt = self.system_prompt();
@@ -1292,150 +1182,97 @@ impl Agent {
         self.messages.extend(recent);
         self.reset_usage_tracking();
         let compacted = self.estimated_tokens();
-        println!(
-            "{}",
-            ui::cyan(&format!(
-                "Compaction complete · context ~{} → ~{} tokens",
-                ui::format_number(estimated),
-                ui::format_number(compacted)
-            ))
-        );
+        ui.compaction_finished(estimated, compacted);
         Ok(())
     }
 
-    pub async fn turn(
+    /// Whether the currently configured model advertises image input.
+    pub fn supports_image_input(&self) -> bool {
+        self.config
+            .input_modalities
+            .iter()
+            .any(|modality| modality == "image")
+    }
+
+    /// Runs one user turn with optional image attachments. Images are sent as
+    /// OpenAI-style `image_url` parts (serialized to Ollama's native `images`
+    /// array by the client when the native endpoint is used) and require the
+    /// selected model to declare `image` input.
+    pub async fn turn_with_images(
         &mut self,
         user_text: &str,
-        footer: &Footer,
-        input: &mut Input,
-        session: &mut Session,
+        images: &[crate::types::ImageInput],
+        ui: &dyn Frontend,
     ) -> Result<()> {
-        self.messages.push(Message::user(user_text));
+        if !images.is_empty() && !self.supports_image_input() {
+            bail!(
+                "The selected model declares no image input (modalities: {}). Pick a vision model or remove the attachments.",
+                if self.config.input_modalities.is_empty() {
+                    "none".to_string()
+                } else {
+                    self.config.input_modalities.join(", ")
+                }
+            );
+        }
+        self.messages
+            .push(Message::user_with_images(user_text, images));
         self.running_mode = Some(self.selected_mode());
-        session.note_agent_state(self.selected_mode(), self.config.ollama_think.clone());
         let mode = self.effective_mode();
         let request_tools = self.active_tools();
         let mut repair_attempts = 0usize;
-        self.set_activity(footer, "Model generating", self.last_rate);
+        self.set_activity(ui, "Model generating", self.last_rate);
         let max_rounds = self.config.max_rounds;
 
         for round in 0..=max_rounds {
             if round > 0 {
-                ui::print_round_separator();
+                ui.round_separator();
             }
             let wrapping_up = round == max_rounds;
             if wrapping_up {
                 // OpenCode-style wrap-up: the tool budget is gone, so strip
                 // the tools and ask for a text-only summary instead of
                 // failing the turn (MinAgent stops with a hard error).
-                println!(
-                    "{}",
-                    ui::muted(&format!(
-                        "· Tool-round limit of {max_rounds} reached; asking for a text-only wrap-up."
-                    ))
-                );
+                ui.info(&format!(
+                    "· Tool-round limit of {max_rounds} reached; asking for a text-only wrap-up."
+                ));
                 self.messages.push(Message::user(TOOL_ROUND_LIMIT_NUDGE));
             }
-            if let Err(error) = self.compact_automatically_if_needed(footer).await {
-                ui::print_error(&error.to_string());
-                self.ready(footer);
+            if let Err(error) = self.compact_automatically_if_needed(ui).await {
+                ui.error(&error.to_string());
+                self.ready(ui);
                 return Err(error);
             }
             let sent_count = self.messages.len();
             let sent_system = self.system_tokens();
-            let mut streamed = String::new();
             let tracker = RefCell::new(GenerationRate::new());
             tracker.borrow_mut().begin();
 
-            // This round's assistant message streams into its own bubble
-            // (MinAgent opens one per round and closes it with the stream
-            // status; tool-call-only rounds never open it).
-            // One tag per text round; the same number shows in the title and
-            // on the close line so a paragraph is identifiable everywhere.
+            // One assistant frame per round; tool-call-only rounds never open
+            // the text frame. The reasoning frame precedes the answer and is
+            // closed on handoff.
             let response_tag = self.response_number();
-            let assistant_bubble = ui::AssistantBubble::new(format!(
-                "Model · {} [#{}]",
-                self.client.model, response_tag
-            ));
-            let bubble = std::rc::Rc::new(std::cell::RefCell::new(assistant_bubble));
-            bubble.borrow_mut().set_tag(response_tag);
-            {
-                let bubble_writer = std::rc::Rc::clone(&bubble);
-                self.markdown
-                    .borrow_mut()
-                    .set_sink(Some(Box::new(move |text| {
-                        bubble_writer.borrow_mut().write(text);
-                    })));
-            }
-            // The reasoning streams into its own muted frame before the
-            // answer: MinAgent prints thinking as plain muted text, and the
-            // frame keeps the wall of thinking separated, word-wrapped, and
-            // closed with the round status. Reasoning that arrives after the
-            // answer started (rare) falls back to plain muted, and whatever
-            // prints next still needs the line closed.
-            let thinking =
-                std::rc::Rc::new(std::cell::RefCell::new(ui::AssistantBubble::with_style(
-                    format!("Thinking · {}", self.client.model),
-                    ui::BubbleStyle::thinking(),
-                )));
-            let thinking_closed = std::cell::Cell::new(false);
-            let text_seen = std::cell::Cell::new(false);
-            let reasoning_open_line = std::cell::Cell::new(false);
+            ui.text_round_started(&self.client.model, response_tag);
 
             let completion: Option<std::result::Result<crate::types::Completion, anyhow::Error>> = {
-                self.markdown.borrow_mut().end();
                 let mut on_text = |chunk: &str| {
-                    if !text_seen.get() {
-                        text_seen.set(true);
-                        // The first answer chunk hands over from the thinking
-                        // frame: close it and leave MinAgent's blank line
-                        // before the assistant bubble opens.
-                        if !thinking_closed.get() {
-                            thinking.borrow_mut().close("complete");
-                            thinking_closed.set(true);
-                            println!();
-                        }
-                    }
-                    if reasoning_open_line.get() && !chunk.is_empty() {
-                        println!();
-                    }
-                    reasoning_open_line.set(false);
-                    self.markdown.borrow_mut().write(chunk);
-                    self.markdown.borrow_mut().flush();
+                    ui.text_delta(chunk);
                     tracker.borrow_mut().note_delta(chunk);
-                    if footer.should_render() {
-                        if let Some(rate) = tracker.borrow().live() {
-                            crate::ui::set_terminal_title(&format!(
-                                "rustagent · generating · {rate:.1} tok/s"
-                            ));
-                        }
+                    if let Some(rate) = tracker.borrow().live() {
+                        ui.live_rate(rate, false);
                     }
-                    streamed.push_str(chunk);
                 };
                 let hide_reasoning = self.client.is_remote_endpoint();
                 let mut on_reasoning = |chunk: &str| {
                     if !hide_reasoning {
-                        if thinking_closed.get() {
-                            ui::stream_reasoning(chunk);
-                            reasoning_open_line.set(reasoning_leaves_line_open(chunk));
-                        } else {
-                            thinking.borrow_mut().write(chunk);
-                        }
+                        ui.reasoning_delta(chunk);
                     }
                     tracker.borrow_mut().note_delta(chunk);
-                    if footer.should_render() {
-                        if let Some(rate) = tracker.borrow().live() {
-                            crate::ui::set_terminal_title(&format!(
-                                "rustagent · thinking · {rate:.1} tok/s"
-                            ));
-                        }
+                    if let Some(rate) = tracker.borrow().live() {
+                        ui.live_rate(rate, true);
                     }
                 };
                 let mut on_tool_call = |_name: &str| {
-                    if !thinking_closed.get() {
-                        thinking.borrow_mut().close("complete");
-                        thinking_closed.set(true);
-                    }
+                    ui.tool_call_detected();
                 };
                 let tools: Option<&[Value]> = if wrapping_up {
                     None
@@ -1457,91 +1294,9 @@ impl Agent {
                 let result = loop {
                     tokio::select! {
                         result = &mut future => break Some(result),
-                        chunk = input::read_chunk(input) => {
-                            if let Some((value, bulk, more)) = chunk {
-                                let event = session.feed(value, bulk, more);
-                                if !more {
-                                    session.render(footer);
-                                }
-                                match event {
-                                    EditorEvent::Abort | EditorEvent::Cancel => {
-                                        break None;
-                                    }
-                                    EditorEvent::Exit => {
-                                        session.request_exit();
-                                        break None;
-                                    }
-                                    EditorEvent::Submit(text) => {
-                                        let trimmed = text.trim();
-                                        if trimmed.is_empty() {
-                                            continue;
-                                        }
-                                        if matches!(trimmed, "/exit" | "/quit") {
-                                            session.clear_queue();
-                                            session.request_exit();
-                                            break None;
-                                        }
-                                        session.queue_submission(text);
-                                        self.set_activity(
-                                            footer,
-                                            "Model generating",
-                                            self.last_rate,
-                                        );
-                                    }
-                                    EditorEvent::ToggleMode => {
-                                        let next = session.toggle_steering_mode();
-                                        self.select_mode(next);
-                                        session.set_prompt(ui::mode_prompt(next));
-                                        self.set_activity(
-                                            footer,
-                                            "Model generating",
-                                            self.last_rate,
-                                        );
-                                    }
-                                    EditorEvent::CycleThink => {
-                                        if self.is_local_endpoint() {
-                                            let allowed = self.think_cycle_allowed();
-                                            let level =
-                                                session.cycle_steering_think(allowed.as_deref());
-                                            let label = if level == "false" {
-                                                "off"
-                                            } else {
-                                                level.as_str()
-                                            };
-                                            ui::print_info(&ui::warning(&format!(
-                                                "· Thinking: {label} · applies to the next request."
-                                            )));
-                                        } else {
-                                            ui::print_info(&ui::warning(
-                                                "· Ctrl+T only controls thinking with a local Ollama endpoint.",
-                                            ));
-                                        }
-                                    }
-                                    // Printing a full-screen repaint mid-stream
-                                    // risks the same footer desync as Ctrl+T:
-                                    // the copy notice prints, but no redraw.
-                                    EditorEvent::CopyLastResponse => {
-                                        match self.pick_response(None) {
-                                            Ok((tag, text)) => {
-                                                match crate::clipboard::copy(&text) {
-                                                    Ok(backend) => ui::print_info(&ui::muted(
-                                                        &format!(
-                                                    "· Response [#{}] ({} chars) copied ({}).",
-                                                    tag,
-                                                    text.chars().count(),
-                                                    backend
-                                                ),
-                                                    )),
-                                                    Err(error) => ui::print_error(&format!(
-                                                        "Could not copy: {error}"
-                                                    )),
-                                                }
-                                            }
-                                            Err(message) => ui::print_error(&message),
-                                        }
-                                    }
-                                    EditorEvent::None => {}
-                                }
+                        signal = ui.next_signal(false) => {
+                            if self.apply_stream_signal(signal, ui) {
+                                break None;
                             }
                         }
                     }
@@ -1549,25 +1304,11 @@ impl Agent {
                 result
             };
 
-            // Flush the renderer for this assistant message (pending table
-            // header, buffered text) before tool calls or the next round.
-            self.markdown.borrow_mut().end();
-
             let completion = match completion {
                 None => {
-                    if !thinking_closed.get() {
-                        thinking.borrow_mut().close("interrupted");
-                        thinking_closed.set(true);
-                    }
-                    bubble.borrow_mut().close("interrupted");
-                    self.markdown.borrow_mut().set_sink(None);
-                    if reasoning_open_line.get() {
-                        println!();
-                    }
-                    ui::print_info(&ui::warning(
-                        "Response stopped. You can send a new message.",
-                    ));
-                    self.ready(footer);
+                    ui.text_round_finished("interrupted");
+                    ui.warning("Response stopped. You can send a new message.");
+                    self.ready(ui);
                     return Ok(());
                 }
                 Some(Ok(completion)) => {
@@ -1576,40 +1317,24 @@ impl Agent {
                     } else {
                         "complete"
                     };
-                    if !thinking_closed.get() {
-                        thinking.borrow_mut().close(status);
-                        thinking_closed.set(true);
-                    }
-                    bubble.borrow_mut().close(status);
-                    self.markdown.borrow_mut().set_sink(None);
-                    if reasoning_open_line.get() {
-                        println!();
-                    }
+                    ui.text_round_finished(status);
                     completion
                 }
                 Some(Err(error)) => {
-                    if !thinking_closed.get() {
-                        thinking.borrow_mut().close("incomplete");
-                        thinking_closed.set(true);
-                    }
-                    bubble.borrow_mut().close("incomplete");
-                    self.markdown.borrow_mut().set_sink(None);
-                    if reasoning_open_line.get() {
-                        println!();
-                    }
+                    ui.text_round_finished("incomplete");
                     let message = error.to_string();
                     // A malformed tool call is recoverable: ask the model once or
                     // twice for a complete call instead of ending the turn.
                     if message.contains("[INVALID_TOOL_CALL]") && repair_attempts < 2 {
                         repair_attempts += 1;
-                        ui::print_info(&ui::warning("Requesting a corrected tool call."));
+                        ui.warning("Requesting a corrected tool call.");
                         self.messages.push(Message::user(format!(
                             "No tools ran: {message} Return a complete valid call using advertised JSON arguments."
                         )));
-                        self.set_activity(footer, "Model generating", self.last_rate);
+                        self.set_activity(ui, "Model generating", self.last_rate);
                         continue;
                     }
-                    self.ready(footer);
+                    self.ready(ui);
                     return Err(error);
                 }
             };
@@ -1629,7 +1354,7 @@ impl Agent {
 
             let tool_calls = completion.message.tool_calls.clone();
             self.messages.push(completion.message);
-            self.set_activity(footer, "Model generating", self.last_rate);
+            self.set_activity(ui, "Model generating", self.last_rate);
 
             let Some(tool_calls) = tool_calls else {
                 // A "length" stop on a text-only answer is the designed bound
@@ -1641,26 +1366,20 @@ impl Agent {
                     } else {
                         "the endpoint output cap".to_string()
                     };
-                    println!(
-                        "{}",
-                        ui::muted(&format!(
-                            "· Response stopped at {cap}; the partial text is kept — say continue to keep going."
-                        ))
-                    );
+                    ui.info(&format!(
+                        "· Response stopped at {cap}; the partial text is kept — say continue to keep going."
+                    ));
                 }
-                self.ready(footer);
+                self.ready(ui);
                 return Ok(());
             };
             if tool_calls.is_empty() {
                 if completion.finish_reason.as_deref() == Some("length") {
-                    println!(
-                        "{}",
-                        ui::muted(
-                            "· Response stopped at the output cap; the partial text is kept — say continue to keep going."
-                        )
+                    ui.info(
+                        "· Response stopped at the output cap; the partial text is kept — say continue to keep going.",
                     );
                 }
-                self.ready(footer);
+                self.ready(ui);
                 return Ok(());
             }
             if wrapping_up {
@@ -1680,7 +1399,7 @@ impl Agent {
                         ),
                     ));
                 }
-                self.ready(footer);
+                self.ready(ui);
                 bail!(
                     "Stopped after {max_rounds} tool rounds: the wrap-up request still returned tool calls."
                 );
@@ -1702,7 +1421,7 @@ impl Agent {
             }
             if let Some(error) = batch_error {
                 if repair_attempts >= 2 {
-                    self.ready(footer);
+                    self.ready(ui);
                     bail!("Tool request correction limit reached: {error}");
                 }
                 repair_attempts += 1;
@@ -1719,10 +1438,8 @@ impl Agent {
                         format!("Tool result: {metadata}\nError: {error}"),
                     ));
                 }
-                ui::print_info(&ui::warning(
-                    "Tool request was not executed; asking the model to correct it.",
-                ));
-                self.set_activity(footer, "Model working", self.last_rate);
+                ui.warning("Tool request was not executed; asking the model to correct it.");
+                self.set_activity(ui, "Model working", self.last_rate);
                 continue;
             }
 
@@ -1743,7 +1460,7 @@ impl Agent {
                     ));
                     continue;
                 }
-                ui::print_tool_call(&call.function.name, &call.function.arguments);
+                ui.tool_call(&call.function.name, &call.function.arguments);
                 if mode == Mode::Plan && !PLAN_TOOLS.contains(&call.function.name.as_str()) {
                     let metadata = json!({
                         "tool": call.function.name,
@@ -1772,38 +1489,30 @@ impl Agent {
                         None
                     }
                 };
-                let current_activity = RefCell::new(match &mcp_entry {
-                    Some(entry) => format!("MCP {}/{}", entry.server_name, entry.remote_tool_name),
-                    None => tool_activity(&call.function.name),
-                });
-                {
-                    let activity = current_activity.borrow().clone();
-                    self.set_activity(footer, &activity, self.last_rate);
-                }
-                let on_activity = |activity: &str| {
-                    *current_activity.borrow_mut() = activity.to_string();
-                    self.set_activity(footer, activity, self.last_rate);
-                };
                 let outcome: ToolOutcome = if let Some(entry) = mcp_entry {
                     let parsed: Value =
                         serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
                     let mut approved = true;
                     if self.config.mcp_mode == PermissionMode::Ask {
-                        on_activity("Approval needed");
+                        self.set_activity(ui, "Approval needed", self.last_rate);
                         let subject = format!("{}/{}", entry.server_name, entry.remote_tool_name);
-                        approved = session
-                            .read_permission(input, footer, "Allow this MCP call? ", &subject)
+                        approved = ui
+                            .approve(ApprovalRequest {
+                                question: "Allow this MCP call? ".to_string(),
+                                subject,
+                                kind: ApprovalKind::Mcp,
+                            })
                             .await;
                     }
                     if !approved {
                         ToolOutcome {
                             result: Ok(
-                                "MCP call denied by the user; it was not executed.".to_string()
+                                "MCP call denied by the user; it was not executed.".to_string(),
                             ),
                             aborted: false,
                         }
                     } else {
-                        on_activity("Running MCP");
+                        self.set_activity(ui, "Running MCP", self.last_rate);
                         match self.mcp.execute(&call.function.name, &parsed).await {
                             Ok((text, _is_error)) => ToolOutcome {
                                 result: Ok(text),
@@ -1816,38 +1525,43 @@ impl Agent {
                         }
                     }
                 } else {
-                    let context = tools::ToolContext {
-                        root: &self.config.root,
-                        terminal_mode: self.config.terminal_mode,
-                        skills_mode: self.config.skills_mode,
-                        skills: &self.skills,
+                    let current_activity = RefCell::new(tool_activity(&call.function.name));
+                    self.set_activity(ui, &current_activity.borrow(), self.last_rate);
+                    let outcome = {
+                        let on_activity = |activity: &str| {
+                            *current_activity.borrow_mut() = activity.to_string();
+                            self.set_activity(ui, activity, self.last_rate);
+                        };
+                        let context = tools::ToolContext {
+                            root: &self.config.root,
+                            terminal_mode: self.config.terminal_mode,
+                            skills_mode: self.config.skills_mode,
+                            skills: &self.skills,
+                        };
+                        let future = tools::execute_with_activity(
+                            &context,
+                            &request_tools,
+                            &call.function.name,
+                            &call.function.arguments,
+                            &on_activity,
+                            Some(ui),
+                        );
+                        // A tool failure is data for the model, not a reason to
+                        // end the turn: wrap it as an error result and keep going.
+                        match future.await {
+                            Ok(outcome) => outcome,
+                            Err(error) => ToolOutcome {
+                                result: Err(error),
+                                aborted: false,
+                            },
+                        }
                     };
-                    let future = tools::execute_with_activity(
-                        &context,
-                        &request_tools,
-                        &call.function.name,
-                        &call.function.arguments,
-                        &on_activity,
-                        Some(tools::ToolInput {
-                            input,
-                            session,
-                            footer,
-                        }),
-                    );
-                    // A tool failure is data for the model, not a reason to end
-                    // the turn: wrap it as an error result and keep going.
-                    match future.await {
-                        Ok(outcome) => outcome,
-                        Err(error) => ToolOutcome {
-                            result: Err(error),
-                            aborted: false,
-                        },
-                    }
+                    outcome
                 };
                 let parsed_args: Value =
                     serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
                 let envelope = tool_envelope(&call.function.name, &parsed_args, outcome.result);
-                ui::print_tool_result(&summarize_tool_result(&envelope));
+                ui.tool_result(&summarize_tool_result(&envelope));
                 self.messages.push(Message::tool(call.id.clone(), envelope));
                 if outcome.aborted {
                     // Feed synthetic results for any remaining calls so the next
@@ -1870,17 +1584,74 @@ impl Agent {
                 }
             }
             if aborted {
-                ui::print_info(&ui::warning(
-                    "Response stopped. You can send a new message.",
-                ));
-                self.ready(footer);
+                ui.warning("Response stopped. You can send a new message.");
+                self.ready(ui);
                 return Ok(());
             }
-            self.set_activity(footer, "Model working", self.last_rate);
+            self.set_activity(ui, "Model working", self.last_rate);
         }
-        self.ready(footer);
+        self.ready(ui);
         bail!("Stopped after {max_rounds} tool rounds without a final answer.");
     }
+
+    /// Text-only turn (the terminal TUI's path).
+    pub async fn turn(&mut self, user_text: &str, ui: &dyn Frontend) -> Result<()> {
+        self.turn_with_images(user_text, &[], ui).await
+    }
+
+    /// Applies a control signal observed while streaming. Returns `true` when
+    /// the current response must stop (Esc / exit).
+    fn apply_stream_signal(&self, signal: TurnSignal, ui: &dyn Frontend) -> bool {
+        match signal {
+            TurnSignal::None => false,
+            TurnSignal::Abort | TurnSignal::Exit => true,
+            TurnSignal::ToggleMode => {
+                let next = self.selected_mode().toggle();
+                self.pending_steering.borrow_mut().mode = Some(next);
+                self.select_mode(next);
+                ui.mode_changed(next);
+                self.set_activity(ui, "Model generating", self.last_rate);
+                false
+            }
+            TurnSignal::CycleThink => {
+                if self.is_local_endpoint() {
+                    let allowed = self.think_cycle_allowed();
+                    let level = ui.cycle_think(
+                        self.config.ollama_think.as_deref(),
+                        allowed.as_deref(),
+                    );
+                    self.pending_steering.borrow_mut().think = Some(Some(level.clone()));
+                    let label = if level == "false" {
+                        "off".to_string()
+                    } else {
+                        level
+                    };
+                    ui.warning(&format!(
+                        "· Thinking: {label} · applies to the next request."
+                    ));
+                } else {
+                    ui.warning("· Ctrl+T only controls thinking with a local Ollama endpoint.");
+                }
+                false
+            }
+            TurnSignal::CopyLastResponse => {
+                match self.pick_response(None) {
+                    Ok((tag, text)) => match ui.copy_to_clipboard(&text) {
+                        Ok(backend) => ui.info(&format!(
+                            "· Response [#{}] ({} chars) copied ({}).",
+                            tag,
+                            text.chars().count(),
+                            backend
+                        )),
+                        Err(error) => ui.error(&format!("Could not copy: {error}")),
+                    },
+                    Err(message) => ui.error(&message),
+                }
+                false
+            }
+        }
+    }
+
 }
 
 #[cfg(test)]
@@ -1963,29 +1734,6 @@ mod tests {
         assert_eq!(compaction_budget(4096), (1024, 1024));
     }
 
-    #[test]
-    fn dynamic_suffix_always_carries_the_build_version() {
-        // The status tail must identify the running build even when proc time
-        // and the rate meter are absent (fresh prompt, nothing generated yet).
-        let tail = dynamic_suffix(Duration::ZERO, None);
-        assert!(
-            tail.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
-            "expected the build version in the status tail, got: {tail}"
-        );
-
-        let full = dynamic_suffix(Duration::from_secs(65), Some(2.6));
-        assert!(full.contains("proc"));
-        assert!(full.contains("t/s"));
-        assert!(
-            full.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
-            "expected the build version after proc and rate, got: {full}"
-        );
-        // Version always closes the status row, after the dynamic parts.
-        let version_position = full
-            .find(&format!("v{}", env!("CARGO_PKG_VERSION")))
-            .expect("version present");
-        assert!(full.rfind("proc").unwrap() < version_position);
-    }
 
     #[test]
     fn cut_point_keeps_recent_within_budget() {
@@ -2176,18 +1924,5 @@ mod context_window_tests {
         assert_eq!(resolve_context_window(65_536, Some(65_536)), (65_536, None));
         assert_eq!(resolve_context_window(65_536, None), (65_536, None));
         assert_eq!(resolve_context_window(65_536, Some(0)), (65_536, None));
-    }
-}
-
-#[cfg(test)]
-mod reasoning_line_tests {
-    use super::*;
-
-    #[test]
-    fn reasoning_chunks_report_open_lines() {
-        assert!(reasoning_leaves_line_open("thinking..."));
-        assert!(reasoning_leaves_line_open("line\nmore"));
-        assert!(!reasoning_leaves_line_open("closed\n"));
-        assert!(!reasoning_leaves_line_open(""));
     }
 }

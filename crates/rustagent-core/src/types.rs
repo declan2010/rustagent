@@ -1,6 +1,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// One image attached to a user message. `data_base64` is raw base64 without a
+/// `data:` prefix, `mime` is a type such as `image/png` or `image/jpeg`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageInput {
+    pub mime: String,
+    pub data_base64: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Message {
     pub role: String,
@@ -26,6 +34,32 @@ impl Message {
         Self {
             role: "user".into(),
             content: Some(Value::String(text.into())),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    /// A user message that may carry images. Text-only messages keep the plain
+    /// string content shape; with images the content is an OpenAI-compatible
+    /// array of text and `image_url` data-URL parts.
+    pub fn user_with_images(text: impl Into<String>, images: &[ImageInput]) -> Self {
+        let text = text.into();
+        if images.is_empty() {
+            return Self::user(text);
+        }
+        let mut parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
+        parts.push(serde_json::json!({ "type": "text", "text": text }));
+        for image in images {
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:{};base64,{}", image.mime, image.data_base64)
+                }
+            }));
+        }
+        Self {
+            role: "user".into(),
+            content: Some(Value::Array(parts)),
             tool_calls: None,
             tool_call_id: None,
         }
@@ -91,4 +125,41 @@ pub struct Completion {
     /// "length" stop is the designed `OPENAI_NUM_PREDICT` bound: the agent
     /// keeps the partial text and reports the cap instead of failing.
     pub finish_reason: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_user_message_keeps_string_content() {
+        let message = Message::user("hello");
+        assert_eq!(message.content, Some(Value::String("hello".to_string())));
+        assert_eq!(message.text(), "hello");
+    }
+
+    #[test]
+    fn user_images_become_openai_content_parts() {
+        let image = ImageInput {
+            mime: "image/png".to_string(),
+            data_base64: "aGVsbG8=".to_string(),
+        };
+        let message = Message::user_with_images("describe this", &[image]);
+        let parts = message.content.as_ref().unwrap().as_array().expect("array");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text"], "describe this");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            "data:image/png;base64,aGVsbG8="
+        );
+        assert_eq!(message.text(), "describe this");
+    }
+
+    #[test]
+    fn empty_images_keep_the_plain_user_shape() {
+        let message = Message::user_with_images("hello", &[]);
+        assert_eq!(message.content, Some(Value::String("hello".to_string())));
+    }
 }

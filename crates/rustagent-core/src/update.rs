@@ -69,10 +69,10 @@ fn semver_numbers(version: &str) -> Option<Vec<u64>> {
 
 /// The one-line notice to print when an update is available.
 pub fn notice(remote: &str, current: &str) -> Result<String> {
-    Ok(crate::ui::muted(&format!(
+    Ok(format!(
         "· Update available: {} (this build is {}). See https://github.com/declan2010/rustagent/releases",
         remote, current
-    )))
+    ))
 }
 
 #[cfg(test)]

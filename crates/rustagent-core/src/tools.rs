@@ -5,11 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use crate::config::PermissionMode;
-use crate::footer::Footer;
-use crate::input::{self, Input};
-use crate::prompt::{EditorEvent, Session};
+use crate::frontend::{ApprovalKind, ApprovalRequest, Frontend, TurnSignal};
 use crate::skills;
-use crate::ui;
 
 /// Outcome of a tool call. `aborted` is set when the user pressed Esc while a
 /// long-running tool (the terminal command) was executing.
@@ -849,12 +846,6 @@ fn search_files(root: &Path, args: &Value) -> Result<String> {
     ))
 }
 
-pub struct ToolInput<'a> {
-    pub input: &'a mut Input,
-    pub session: &'a mut Session,
-    pub footer: &'a Footer,
-}
-
 /// Permission bundle handed to the tool executor: terminal mode, skill mode,
 /// and the discovered skills for `load_skill`.
 pub struct ToolContext<'a> {
@@ -871,7 +862,7 @@ async fn load_skill(
     args: &Value,
     mode: PermissionMode,
     on_activity: &dyn Fn(&str),
-    mut interactive: Option<ToolInput<'_>>,
+    interactive: Option<&dyn Frontend>,
 ) -> Result<ToolOutcome> {
     if mode == PermissionMode::Off {
         bail!("[UNAVAILABLE_TOOL] Tool 'load_skill' is unavailable.");
@@ -883,11 +874,14 @@ async fn load_skill(
             .and_then(Value::as_str)
             .unwrap_or("(unnamed skill)")
             .to_string();
-        let approved = match interactive.as_mut() {
-            Some(io) => {
-                io.session
-                    .read_permission(io.input, io.footer, "Allow this skill load? ", &subject)
-                    .await
+        let approved = match interactive {
+            Some(ui) => {
+                ui.approve(ApprovalRequest {
+                    question: "Allow this skill load? ".to_string(),
+                    subject,
+                    kind: ApprovalKind::Skill,
+                })
+                .await
             }
             None => true,
         };
@@ -911,7 +905,7 @@ async fn run_terminal(
     args: &Value,
     mode: PermissionMode,
     on_activity: &dyn Fn(&str),
-    mut interactive: Option<ToolInput<'_>>,
+    interactive: Option<&dyn Frontend>,
 ) -> Result<ToolOutcome> {
     if mode == PermissionMode::Off {
         bail!("[UNAVAILABLE_TOOL] Tool 'run_terminal' is unavailable.");
@@ -925,8 +919,15 @@ async fn run_terminal(
     }
     if mode == PermissionMode::Ask {
         on_activity("Approval needed");
-        let approved = match interactive.as_mut() {
-            Some(io) => io.session.read_approval(io.input, io.footer, command).await,
+        let approved = match interactive {
+            Some(ui) => {
+                ui.approve(ApprovalRequest {
+                    question: "Allow this command? ".to_string(),
+                    subject: command.to_string(),
+                    kind: ApprovalKind::Terminal,
+                })
+                .await
+            }
             None => true,
         };
         if !approved {
@@ -964,8 +965,8 @@ async fn run_terminal(
         .map_err(|error| anyhow!("Could not start the command: {error}"))?;
 
     let mut aborted = false;
-    let output: Option<std::process::Output> = match interactive.as_mut() {
-        Some(io) => {
+    let output: Option<std::process::Output> = match interactive {
+        Some(ui) => {
             let wait = tokio::time::timeout(
                 std::time::Duration::from_secs(120),
                 child.wait_with_output(),
@@ -989,55 +990,13 @@ async fn run_terminal(
                             }
                         }
                     }
-                    chunk = input::read_chunk(io.input) => {
-                        if let Some((value, bulk, more)) = chunk {
-                            let event = io.session.feed(value, bulk, more);
-                            if !more {
-                                io.session.render(io.footer);
+                    signal = ui.next_signal(true) => {
+                        match signal {
+                            TurnSignal::Abort | TurnSignal::Exit => {
+                                aborted = true;
+                                break None;
                             }
-                            match event {
-                                EditorEvent::Abort | EditorEvent::Cancel => {
-                                    aborted = true;
-                                    break None;
-                                }
-                                EditorEvent::Exit => {
-                                    io.session.request_exit();
-                                    aborted = true;
-                                    break None;
-                                }
-                                EditorEvent::Submit(text) => {
-                                    let trimmed = text.trim();
-                                    if trimmed.is_empty() {
-                                        continue;
-                                    }
-                                    if matches!(trimmed, "/exit" | "/quit") {
-                                        io.session.clear_queue();
-                                        io.session.request_exit();
-                                        aborted = true;
-                                        break None;
-                                    }
-                                    io.session.queue_submission(text);
-                                    on_activity("Running Terminal");
-                                }
-                                EditorEvent::ToggleMode => {
-                                    let next = io.session.toggle_steering_mode();
-                                    io.session.set_prompt(ui::mode_prompt(next));
-                                    io.session.render(io.footer);
-                                }
-                                EditorEvent::CycleThink => {
-                                    let level = io.session.cycle_steering_think(None);
-                                    let label = if level == "false" {
-                                        "off"
-                                    } else {
-                                        level.as_str()
-                                    };
-                                    ui::print_info(&ui::warning(&format!(
-                                        "· Thinking: {label} · applies to the next request."
-                                    )));
-                                }
-                                EditorEvent::CopyLastResponse => {}
-                                EditorEvent::None => {}
-                            }
+                            _ => continue,
                         }
                     }
                 }
@@ -1107,8 +1066,8 @@ pub async fn execute(
 
 /// Like [`execute`], but reports activity transitions (used by the footer to
 /// show `Approval needed` while a terminal command waits for confirmation) and
-/// accepts an optional [`ToolInput`] bundle so the shared editor can collect
-/// approval lines, queue prompts, and abort a long terminal command.
+/// accepts an optional [`Frontend`] so the shared UI can collect approval
+/// lines, queue prompts, and abort a long terminal command.
 /// `aborted` in the [`ToolOutcome`] signals that the user pressed Esc.
 pub async fn execute_with_activity(
     context: &ToolContext<'_>,
@@ -1116,7 +1075,7 @@ pub async fn execute_with_activity(
     name: &str,
     arguments: &str,
     on_activity: &dyn Fn(&str),
-    interactive: Option<ToolInput<'_>>,
+    interactive: Option<&dyn Frontend>,
 ) -> Result<ToolOutcome> {
     let args = validate_arguments(name, arguments, tools)?;
     let outcome: ToolOutcome = match name {

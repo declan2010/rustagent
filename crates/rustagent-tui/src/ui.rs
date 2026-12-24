@@ -5,7 +5,8 @@ use std::time::Duration;
 use terminal_size::{Width, terminal_size};
 use unicode_width::UnicodeWidthStr;
 
-use crate::config::{Config, PermissionMode};
+use rustagent_core::config::{Config, PermissionMode};
+use rustagent_core::agent::Mode;
 
 // MinAgent's truecolor palette, kept identical so both agents look the same.
 pub const CYAN: (u8, u8, u8) = (31, 226, 220);
@@ -400,12 +401,19 @@ pub fn clear_screen() {
 }
 
 /// Prompt label for the current agent mode, matching MinAgent's `modeInputPrompt`.
-pub fn mode_prompt(mode: crate::agent::Mode) -> String {
+fn mode_color(mode: Mode) -> (u8, u8, u8) {
+    match mode {
+        Mode::Build => SUCCESS,
+        Mode::Plan => PLAN_ORANGE,
+    }
+}
+
+pub fn mode_prompt(mode: Mode) -> String {
     let label = mode.as_str();
     if !use_color() {
         return format!("{label} › ");
     }
-    format!("{} {} ", styled(label, mode.color(), true), cyan("›"))
+    format!("{} {} ", styled(label, mode_color(mode), true), cyan("›"))
 }
 
 pub fn stream_text(chunk: &str) {

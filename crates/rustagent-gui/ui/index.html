@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RustAgent</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header id="topbar">
+        <div class="brand">
+          <span class="logo">◆</span>
+          <div class="brand-text">
+            <strong>RustAgent</strong>
+            <span id="workspace" class="sub">connecting…</span>
+          </div>
+        </div>
+        <div class="controls">
+          <label class="control" title="Model">
+            <span>Model</span>
+            <select id="model-select"></select>
+          </label>
+          <label class="control" title="Thinking level">
+            <span>Think</span>
+            <select id="think-select">
+              <option value="auto">auto</option>
+              <option value="off">off</option>
+              <option value="on">on</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+            </select>
+          </label>
+          <button id="mode-btn" class="pill" title="Toggle Build / Plan (applies to the next request while running)">
+            Build
+          </button>
+          <button id="new-chat-btn" class="ghost" title="Start a new conversation">New chat</button>
+        </div>
+      </header>
+
+      <div id="statusbar">
+        <span id="status-activity" class="status-activity">Starting…</span>
+        <span id="status-model" class="status-model"></span>
+        <span id="status-context" class="status-context"></span>
+        <div class="meter" title="Context usage"><div id="meter-fill"></div></div>
+        <span id="status-percent"></span>
+        <span id="status-timer"></span>
+        <span id="status-rate" class="status-rate"></span>
+        <span id="status-input" class="tag" hidden></span>
+        <span id="status-queue" class="tag queue-tag" hidden></span>
+      </div>
+
+      <main id="transcript" tabindex="0" aria-live="polite">
+        <section id="welcome" class="welcome">
+          <h1>RustAgent</h1>
+          <p class="welcome-sub">A shared-core desktop window for your local and cloud models.</p>
+          <div class="welcome-grid">
+            <div class="welcome-card">
+              <h3>Attach images</h3>
+              <p>
+                <kbd>Ctrl</kbd>+<kbd>V</kbd> a screenshot or copied image straight into the prompt,
+                drop image files on the window, or use the attach button. Vision models receive them
+                as multimodal input.
+              </p>
+            </div>
+            <div class="welcome-card">
+              <h3>Tools &amp; approvals</h3>
+              <p>
+                The agent can inspect and edit the workspace and run terminal commands, depending on
+                the permission modes. Gated actions ask for approval in this window.
+              </p>
+            </div>
+            <div class="welcome-card">
+              <h3>One window, no tabs</h3>
+              <p>
+                This is a dedicated single-window frontend over the same RustAgent core as the
+                terminal TUI. Endpoints, models, tools, MCP and skills behave identically.
+              </p>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer id="composer-wrap">
+        <div id="attachments" class="attachments" hidden></div>
+        <div id="drop-overlay" class="drop-overlay" hidden>
+          <div>Drop images to attach</div>
+        </div>
+        <div class="composer">
+          <button id="attach-btn" class="icon-btn" title="Attach images">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+              <path
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d="M21 11.5l-8.6 8.6a5 5 0 0 1-7.1-7.1l8.6-8.6a3.4 3.4 0 0 1 4.8 4.8l-8.6 8.6a1.8 1.8 0 0 1-2.5-2.5l8-8"
+              />
+            </svg>
+          </button>
+          <input id="file-input" type="file" accept="image/*" multiple hidden />
+          <textarea
+            id="input"
+            rows="1"
+            placeholder="Message RustAgent…  (paste an image with Ctrl+V)"
+            spellcheck="true"
+          ></textarea>
+          <button id="send-btn" class="send-btn" title="Send (Enter)">Send</button>
+          <button id="stop-btn" class="stop-btn" hidden title="Stop the current response (Esc)">Stop</button>
+        </div>
+        <div class="hint">
+          Enter sends · Shift+Enter newline · Ctrl+V pastes screenshots/images · Drop images anywhere
+        </div>
+      </footer>
+
+      <div id="modal" class="modal" hidden>
+        <div class="modal-card" role="dialog" aria-modal="true">
+          <h3 id="modal-title">Approval needed</h3>
+          <p id="modal-question"></p>
+          <pre id="modal-subject"></pre>
+          <div class="modal-actions">
+            <button id="deny-btn" class="ghost">Deny</button>
+            <button id="approve-btn" class="send-btn">Approve</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="toast" class="toast" hidden></div>
+    </div>
+    <script src="app.js"></script>
+  </body>
+</html>

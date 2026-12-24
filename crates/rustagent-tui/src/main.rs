@@ -1,29 +1,23 @@
-mod agent;
 mod clipboard;
-mod config;
-mod context;
 mod footer;
-mod genrate;
+mod frontend;
 mod input;
 mod markdown;
-mod mcp;
-mod openai;
 mod prompt;
-mod skills;
-mod tools;
-mod types;
+mod status;
 mod ui;
-mod update;
 
 use anyhow::Result;
 use std::io::IsTerminal;
 
-use agent::Agent;
-use config::EndpointProfile;
 use footer::Footer;
+use frontend::TuiFrontend;
 use input::Input;
-use openai::ModelEntry;
 use prompt::{EditorEvent, Session};
+use rustagent_core::agent::{self, Agent};
+use rustagent_core::config::{self, EndpointProfile};
+use rustagent_core::openai::ModelEntry;
+use rustagent_core::update;
 
 #[tokio::main]
 async fn main() {
@@ -31,6 +25,61 @@ async fn main() {
         ui::print_error(&error.to_string());
         std::process::exit(1);
     }
+}
+
+/// Locates the sibling desktop binary built by the workspace
+/// (`cargo build --release --workspace` puts both in `target/release`).
+fn gui_binary() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = if cfg!(windows) {
+        "rustagent-gui.exe"
+    } else {
+        "rustagent-gui"
+    };
+    let sibling = exe.parent()?.join(name);
+    sibling.is_file().then_some(sibling)
+}
+
+fn launch_gui() -> Result<()> {
+    let gui = gui_binary().ok_or_else(|| {
+        anyhow::anyhow!(
+            "rustagent-gui was not found next to this binary; build it with `cargo build --release --workspace`."
+        )
+    })?;
+    let status = std::process::Command::new(&gui).status()?;
+    if !status.success() {
+        anyhow::bail!("{gui:?} exited with {status}");
+    }
+    Ok(())
+}
+
+/// Launched from a desktop icon / menu there is no TTY to drive the terminal
+/// UI; when a graphical session is available, hand off to the single-window
+/// desktop app. Terminal launches (any TTY) and scripted stdin (pipe/file)
+/// always stay on the TUI.
+fn should_auto_launch_gui() -> bool {
+    if std::env::var_os("RUSTAGENT_TUI").is_some() {
+        return false;
+    }
+    let display = std::env::var_os("DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if !display {
+        return false;
+    }
+    if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(metadata) = std::fs::metadata("/proc/self/fd/0") {
+            let kind = metadata.file_type();
+            if kind.is_fifo() || kind.is_file() {
+                return false;
+            }
+        }
+    }
+    gui_binary().is_some()
 }
 
 async fn run() -> Result<()> {
@@ -44,7 +93,9 @@ async fn run() -> Result<()> {
             env!("CARGO_PKG_VERSION")
         );
         println!();
-        println!("Usage: rustagent");
+        println!("Usage: rustagent [--gui|--tui]");
+        println!("  --gui   Open the single-window desktop app (rustagent-gui) instead of the TUI");
+        println!("  --tui   Force the terminal UI (default; also used for piped input)");
         println!();
         println!("Configuration is read from the environment and an optional .env file");
         println!("(current directory, ~/.config/rustagent/.env, or next to the binary):");
@@ -84,6 +135,14 @@ async fn run() -> Result<()> {
         println!("rustagent {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if arguments.iter().any(|argument| argument == "--gui") {
+        return launch_gui();
+    }
+    // Auto-handoff only when launched bare: explicit --tui or any other
+    // argument stays on the terminal path.
+    if arguments.is_empty() && should_auto_launch_gui() {
+        return launch_gui();
+    }
 
     let config = config::load()?;
     let mut agent = Agent::new(config).await?;
@@ -100,6 +159,7 @@ async fn run() -> Result<()> {
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let footer = Footer::new();
     footer.init();
+    let status_ui = TuiFrontend::status_only(&footer);
     // Raw-input mode for the session (keeps OPOST so println! still renders).
     let _raw_guard = input::enable_raw_mode();
     let mut input = Input::spawn();
@@ -124,7 +184,7 @@ async fn run() -> Result<()> {
     if let Some(notice) = input_notice {
         println!("{}", ui::muted(&notice));
     }
-    agent.render_ready(&footer);
+    agent.render_ready(&status_ui);
     session.render(&footer);
 
     // Update check: one GitHub request per run, delivered to the loop through
@@ -150,11 +210,11 @@ async fn run() -> Result<()> {
             break;
         }
         if let Ok(text) = update_rx.try_recv() {
-            println!("{text}");
+            println!("{}", ui::muted(&text));
             session.render(&footer);
         }
         let (line, from_queue) = if let Some(queued) = session.pop_queued() {
-            agent.apply_queued(&footer, queued.mode, queued.think);
+            agent.apply_queued(&status_ui, queued.mode, queued.think);
             session.note_agent_state(agent.selected_mode(), agent.config.ollama_think.clone());
             session.set_prompt(ui::mode_prompt(agent.selected_mode()));
             session.render(&footer);
@@ -163,7 +223,7 @@ async fn run() -> Result<()> {
             match next_event(&mut agent, &footer, &mut input, &mut session).await {
                 EditorEvent::Submit(text) => (text, false),
                 EditorEvent::ToggleMode => {
-                    agent.toggle_mode(&footer);
+                    agent.toggle_mode(&status_ui);
                     session
                         .note_agent_state(agent.selected_mode(), agent.config.ollama_think.clone());
                     session.set_prompt(ui::mode_prompt(agent.selected_mode()));
@@ -196,7 +256,8 @@ async fn run() -> Result<()> {
             ui::print_submitted(trimmed);
         }
         let exited = handle_input(&mut agent, &footer, trimmed, &mut input, &mut session).await;
-        agent.apply_steering(&footer, &session.take_steering());
+        let steering = session.take_steering();
+        agent.apply_steering(&status_ui, &steering);
         session.note_agent_state(agent.selected_mode(), agent.config.ollama_think.clone());
         session.set_prompt(ui::mode_prompt(agent.selected_mode()));
         session.render(&footer);
@@ -235,6 +296,7 @@ async fn next_event(
 }
 
 fn cycle_think(agent: &mut Agent, footer: &Footer) {
+    let frontend = TuiFrontend::status_only(footer);
     if agent.config.endpoint_profile == EndpointProfile::StrataLocal {
         // rustingstrata solo acepta enable_thinking on/off por request
         // (chat_template_kwargs; el default del serve es --think false).
@@ -250,7 +312,7 @@ fn cycle_think(agent: &mut Agent, footer: &Footer) {
         if let Err(error) = config::persist_think(EndpointProfile::StrataLocal, next.as_deref()) {
             ui::print_error(&format!("· could not save thinking mode: {error}"));
         }
-        agent.set_activity(footer, "Ready", agent.last_rate);
+        agent.set_activity(&frontend, "Ready", agent.last_rate);
         ui::print_info(&ui::warning(&format!(
             "· Thinking: {} · applies to the next request.",
             agent.think_label_string()
@@ -272,7 +334,7 @@ fn cycle_think(agent: &mut Agent, footer: &Footer) {
         if let Err(error) = config::persist_think(EndpointProfile::Magnitude, next.as_deref()) {
             ui::print_error(&format!("· could not save thinking mode: {error}"));
         }
-        agent.set_activity(footer, "Ready", agent.last_rate);
+        agent.set_activity(&frontend, "Ready", agent.last_rate);
         ui::print_info(&ui::warning(&format!(
             "· Thinking: {} · applies to the next request.",
             agent.think_label_string()
@@ -293,7 +355,7 @@ fn cycle_think(agent: &mut Agent, footer: &Footer) {
         if let Err(error) = config::persist_think(EndpointProfile::Unsloth, next.as_deref()) {
             ui::print_error(&format!("· could not save thinking mode: {error}"));
         }
-        agent.set_activity(footer, "Ready", agent.last_rate);
+        agent.set_activity(&frontend, "Ready", agent.last_rate);
         ui::print_info(&ui::warning(&format!(
             "· Thinking: {} · applies to the next request.",
             agent.think_label_string()
@@ -314,7 +376,7 @@ fn cycle_think(agent: &mut Agent, footer: &Footer) {
         if let Err(error) = config::persist_think(EndpointProfile::OpenRouter, next.as_deref()) {
             ui::print_error(&format!("· could not save thinking mode: {error}"));
         }
-        agent.set_activity(footer, "Ready", agent.last_rate);
+        agent.set_activity(&frontend, "Ready", agent.last_rate);
         ui::print_info(&ui::warning(&format!(
             "· Thinking: {} · applies to the next request.",
             agent.think_label_string()
@@ -332,7 +394,7 @@ fn cycle_think(agent: &mut Agent, footer: &Footer) {
         // The /api/show snapshot proves the model has no thinking capability.
         agent.config.ollama_think = Some("false".to_string());
         agent.client.ollama_think = agent.config.ollama_think.clone();
-        agent.set_activity(footer, "Ready", agent.last_rate);
+        agent.set_activity(&frontend, "Ready", agent.last_rate);
         ui::print_info(&ui::warning(&format!(
             "· {} does not support thinking; thinking stays off.",
             agent.config.model
@@ -342,7 +404,7 @@ fn cycle_think(agent: &mut Agent, footer: &Footer) {
     let next = agent::next_think_level(agent.config.ollama_think.as_deref(), allowed.as_deref());
     agent.config.ollama_think = next;
     agent.client.ollama_think = agent.config.ollama_think.clone();
-    agent.set_activity(footer, "Ready", agent.last_rate);
+    agent.set_activity(&frontend, "Ready", agent.last_rate);
     ui::print_info(&ui::warning(&format!(
         "· Thinking: {} · applies to the next request.",
         agent.think_label_string()
@@ -356,9 +418,10 @@ fn on_prompt_action(
     footer: &Footer,
     action: prompt::PromptAction,
 ) -> prompt::PromptActionResult {
+    let frontend = TuiFrontend::status_only(footer);
     match action {
         prompt::PromptAction::ToggleMode => {
-            agent.toggle_mode(footer);
+            agent.toggle_mode(&frontend);
             prompt::PromptActionResult {
                 prompt: Some(ui::mode_prompt(agent.selected_mode())),
                 notice: None,
@@ -372,7 +435,7 @@ fn on_prompt_action(
                 if allowed.as_deref().is_some_and(|states| states.len() <= 1) {
                     agent.config.ollama_think = Some("false".to_string());
                     agent.client.ollama_think = agent.config.ollama_think.clone();
-                    agent.set_activity(footer, "Ready", agent.last_rate);
+                    agent.set_activity(&frontend, "Ready", agent.last_rate);
                     ui::warning(&format!(
                         "· {} does not support thinking; thinking stays off.",
                         agent.config.model
@@ -384,7 +447,7 @@ fn on_prompt_action(
                     );
                     agent.config.ollama_think = next;
                     agent.client.ollama_think = agent.config.ollama_think.clone();
-                    agent.set_activity(footer, "Ready", agent.last_rate);
+                    agent.set_activity(&frontend, "Ready", agent.last_rate);
                     ui::warning(&format!(
                         "· Thinking: {} · applies to the next request.",
                         agent.think_label_string()
@@ -437,6 +500,7 @@ async fn handle_input(
     stdin: &mut Input,
     session: &mut Session,
 ) -> bool {
+    let frontend = TuiFrontend::status_only(footer);
     match input {
         "/exit" | "/quit" => {
             session.clear_queue();
@@ -457,11 +521,11 @@ async fn handle_input(
                 agent.skills.len(),
                 agent.mcp.tool_count(),
             );
-            agent.render_ready(footer);
+            agent.render_ready(&frontend);
             return false;
         }
         "/compact" => {
-            match agent.compact(footer).await {
+            match agent.compact(&frontend).await {
                 Ok((before, after)) => ui::print_info(&format!(
                     "Compaction complete · context ~{before} → ~{after} tokens"
                 )),
@@ -517,7 +581,8 @@ async fn handle_input(
         return false;
     }
 
-    match agent.turn(input, footer, stdin, session).await {
+    let turn_ui = TuiFrontend::new(footer, stdin, session);
+    match agent.turn(input, &turn_ui).await {
         Ok(()) => {
             println!();
             false
@@ -531,6 +596,7 @@ async fn handle_input(
 }
 
 fn handle_think(agent: &mut Agent, footer: &Footer, selection: Option<&str>) {
+    let frontend = TuiFrontend::status_only(footer);
     let profile = agent.config.endpoint_profile;
     let Some(raw) = selection else {
         ui::print_info(&format!(
@@ -564,7 +630,7 @@ fn handle_think(agent: &mut Agent, footer: &Footer, selection: Option<&str>) {
     if let Err(error) = config::persist_think(profile, think.as_deref()) {
         ui::print_error(&format!("· could not save thinking mode: {error}"));
     }
-    agent.set_activity(footer, "Ready", agent.last_rate);
+    agent.set_activity(&frontend, "Ready", agent.last_rate);
     ui::print_info(&ui::warning(&format!(
         "· Thinking: {} · applies to the next request.",
         agent.think_label_string()
@@ -576,6 +642,7 @@ async fn select_endpoint_interactive(
     footer: &Footer,
     stdin: &mut Input,
 ) -> Option<EndpointProfile> {
+    let frontend = TuiFrontend::status_only(footer);
     let profiles = [
         EndpointProfile::Ollama,
         EndpointProfile::StrataLocal,
@@ -591,7 +658,7 @@ async fn select_endpoint_interactive(
         .unwrap_or(0);
     let mut selected = current_index;
     let len = profiles.len();
-    agent.set_activity(footer, "Select endpoint", agent.last_rate);
+    agent.set_activity(&frontend, "Select endpoint", agent.last_rate);
     let mut transcript = Some(query_cursor(stdin).await);
     loop {
         let columns = ui::terminal_columns();
@@ -613,7 +680,7 @@ async fn select_endpoint_interactive(
             })
             .collect();
         let panel = ui::endpoint_panel(&labels, current_index, selected, columns);
-        let status = agent.footer_status("Select endpoint", agent.last_rate);
+        let status = status::format_status(&agent.status_snapshot("Select endpoint", agent.last_rate));
         footer.render_selector(&status, &panel, transcript.take().flatten());
         let Some(byte) = stdin.read_byte().await else {
             return None;
@@ -646,17 +713,18 @@ async fn handle_endpoint(
     stdin: &mut Input,
     session: &mut Session,
 ) {
+    let frontend = TuiFrontend::status_only(footer);
     let current = agent.config.endpoint_profile;
     if selection.is_none() {
         let Some(profile) = select_endpoint_interactive(agent, footer, stdin).await else {
             // The selector only closes its panel when it reports a profile:
             // restore the standard footer on Esc/EOF too.
-            agent.set_activity(footer, "Ready", agent.last_rate);
+            agent.set_activity(&frontend, "Ready", agent.last_rate);
             footer.clear_panel();
             return;
         };
         if profile == current {
-            agent.set_activity(footer, "Ready", agent.last_rate);
+            agent.set_activity(&frontend, "Ready", agent.last_rate);
             footer.clear_panel();
             ui::print_info(&format!(
                 "Endpoint {} is already selected.",
@@ -755,7 +823,8 @@ async fn handle_model(
     selection: Option<&str>,
     stdin: &mut Input,
 ) {
-    agent.set_activity(footer, "Loading models", agent.last_rate);
+    let frontend = TuiFrontend::status_only(footer);
+    agent.set_activity(&frontend, "Loading models", agent.last_rate);
     let mut catalog = agent.client.list_models().await;
     // An empty local catalog does not have to be a dead end: pull a small
     // default model and retry the listing once.
@@ -773,7 +842,7 @@ async fn handle_model(
             Ok(models) => {
                 if footer.is_active() && !models.is_empty() {
                     let picked = select_model_interactive(agent, footer, stdin, models).await;
-                    agent.set_activity(footer, "Ready", agent.last_rate);
+                    agent.set_activity(&frontend, "Ready", agent.last_rate);
                     footer.clear_panel();
                     if let Some(entry) = picked {
                         apply_model_switch(agent, footer, &entry).await;
@@ -831,10 +900,11 @@ async fn pull_default_and_relist(
     agent: &mut Agent,
     footer: &Footer,
 ) -> anyhow::Result<Vec<ModelEntry>> {
+    let frontend = TuiFrontend::status_only(footer);
     ui::print_info(&ui::muted(&format!(
         "· The model catalog is empty; pulling {FALLBACK_PULL_MODEL} (light default)...",
     )));
-    agent.set_activity(footer, "Pulling qwen3:0.6b", agent.last_rate);
+    agent.set_activity(&frontend, "Pulling qwen3:0.6b", agent.last_rate);
     let mut previous_key = String::new();
     let mut previous_milestone: Option<usize> = None;
     agent
@@ -985,10 +1055,11 @@ async fn select_model_interactive(
     stdin: &mut Input,
     models: Vec<ModelEntry>,
 ) -> Option<ModelEntry> {
+    let frontend = TuiFrontend::status_only(footer);
     let current = agent.client.model.clone();
     let mut selected = models.iter().position(|m| m.id == current).unwrap_or(0);
     let len = models.len();
-    agent.set_activity(footer, "Select model", agent.last_rate);
+    agent.set_activity(&frontend, "Select model", agent.last_rate);
     // The first render shrinks the scroll region; knowing the transcript
     // cursor lets the footer preserve the rows the taller panel covers.
     let mut transcript = Some(query_cursor(stdin).await);
@@ -1003,7 +1074,7 @@ async fn select_model_interactive(
             Vec::new()
         };
         let panel = ui::model_panel(&ids, &notes, &current, selected, columns);
-        let status = agent.footer_status("Select model", agent.last_rate);
+        let status = status::format_status(&agent.status_snapshot("Select model", agent.last_rate));
         footer.render_selector(&status, &panel, transcript.take().flatten());
         let Some(byte) = stdin.read_byte().await else {
             return None;
@@ -1035,6 +1106,7 @@ async fn select_model_interactive(
 /// support. Shared by the interactive selector and the explicit `/model
 /// <selection>` path.
 async fn apply_model_switch(agent: &mut Agent, footer: &Footer, entry: &ModelEntry) {
+    let frontend = TuiFrontend::status_only(footer);
     if entry.id == agent.client.model {
         ui::print_info(&format!("Model {} is already selected.", entry.id));
         return;
@@ -1136,7 +1208,7 @@ async fn apply_model_switch(agent: &mut Agent, footer: &Footer, entry: &ModelEnt
                     ))
                 );
             }
-            agent.render_ready(footer);
+            agent.render_ready(&frontend);
         }
         Err(error) => ui::print_error(&error.to_string()),
     }
