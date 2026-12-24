@@ -56,6 +56,18 @@ pub enum EndpointProfile {
 }
 
 impl EndpointProfile {
+    /// Profiles in the order shown by the terminal `/endpoint` selector and
+    /// the desktop GUI endpoint menu.
+    pub const ALL: [EndpointProfile; 7] = [
+        Self::Ollama,
+        Self::StrataLocal,
+        Self::Unsloth,
+        Self::OpenRouter,
+        Self::OpenCodeGo,
+        Self::Cloudflare,
+        Self::Magnitude,
+    ];
+
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim().to_lowercase().as_str() {
             "ollama" | "1" => Ok(Self::Ollama),

@@ -28,6 +28,13 @@ struct ModelChoice {
     context: Option<u64>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct EndpointChoice {
+    id: String,
+    base_url: String,
+    model: String,
+}
+
 #[derive(Clone, Debug, Serialize, Default)]
 struct PublicState {
     ready: bool,
@@ -38,6 +45,7 @@ struct PublicState {
     think: String,
     local: bool,
     input_modalities: Vec<String>,
+    endpoint_options: Vec<EndpointChoice>,
     models: Vec<ModelChoice>,
     busy: bool,
     queued: usize,
@@ -67,6 +75,7 @@ enum GuiCommand {
     CycleThink,
     Approval(bool),
     SwitchModel(String),
+    SwitchEndpoint(String),
     RefreshModels,
     NewChat,
     SetThink {
@@ -224,6 +233,19 @@ fn sync_public(
         state.think = agent.think_label_string();
         state.local = agent.is_local_endpoint();
         state.input_modalities = agent.config.input_modalities.clone();
+        state.endpoint_options = EndpointProfile::ALL
+            .iter()
+            .map(|profile| EndpointChoice {
+                id: profile.as_str().to_string(),
+                base_url: profile.base_url().to_string(),
+                model: if *profile == agent.config.endpoint_profile {
+                    agent.config.model.clone()
+                } else {
+                    config::saved_model_for(*profile)
+                        .unwrap_or_else(|| profile.default_model().to_string())
+                },
+            })
+            .collect();
         state.version = env!("CARGO_PKG_VERSION").to_string();
         state.busy = busy;
         state.queued = queued;
@@ -601,6 +623,68 @@ async fn handle_idle(
                 agent.think_label_string()
             ));
         }
+        GuiCommand::SwitchEndpoint(id) => {
+            let profile = match EndpointProfile::parse(&id) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    frontend.error(&error.to_string());
+                    return;
+                }
+            };
+            let current = agent.config.endpoint_profile;
+            if profile == current {
+                frontend.info(&format!(
+                    "Endpoint {} is already selected.",
+                    profile.as_str()
+                ));
+                return;
+            }
+            // Remember where we came from so switching back restores that
+            // profile's model/think, and persist the destination immediately
+            // (the next session starts on it, like the TUI's /endpoint).
+            if let Err(error) = config::persist_endpoint(
+                current,
+                &agent.config.model,
+                agent.config.ollama_think.as_deref(),
+            ) {
+                frontend.warning(&format!("· could not save current endpoint: {error}"));
+            }
+            let model = config::saved_model_for(profile)
+                .unwrap_or_else(|| profile.default_model().to_string());
+            let think = config::saved_think_for(profile).or_else(|| profile.default_think());
+            agent.switch_endpoint(profile, &model, think.clone());
+            if let Err(error) = config::persist_endpoint(profile, &model, think.as_deref()) {
+                frontend.warning(&format!("· could not save endpoint profile: {error}"));
+            }
+            if profile == EndpointProfile::Ollama {
+                agent.client.think_info_for(&model).await;
+                if let Some(note) = agent.apply_input_modalities().await {
+                    frontend.info(&note);
+                }
+            }
+            if let Some(note) = agent.apply_effective_context_window().await {
+                frontend.info(&note);
+            }
+            match agent.client.list_models().await {
+                Ok(models) => {
+                    *models_cache = models.clone();
+                    publish_models(shared, app, &models);
+                }
+                Err(error) => {
+                    models_cache.clear();
+                    publish_models(shared, app, models_cache);
+                    frontend.warning(&format!("Could not list models: {error}"));
+                }
+            }
+            frontend.info(&format!(
+                "Endpoint switched to {} ({}), model {}.",
+                profile.as_str(),
+                profile.base_url(),
+                agent.config.model
+            ));
+            sync_public(shared, app, agent, false, queued.borrow().len());
+            agent.render_ready(frontend);
+        }
         GuiCommand::RefreshModels => match agent.client.list_models().await {
             Ok(models) => {
                 *models_cache = models.clone();
@@ -902,6 +986,13 @@ fn refresh_models(ctl: State<'_, AppCtl>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn switch_endpoint(id: String, ctl: State<'_, AppCtl>) -> Result<(), String> {
+    ctl.tx
+        .send(GuiCommand::SwitchEndpoint(id))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn new_chat(ctl: State<'_, AppCtl>) -> Result<(), String> {
     ctl.tx
         .send(GuiCommand::NewChat)
@@ -967,6 +1058,7 @@ fn main() {
             respond_approval,
             switch_model,
             refresh_models,
+            switch_endpoint,
             new_chat,
             set_think,
             sync_state,

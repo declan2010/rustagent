@@ -16,6 +16,7 @@ const attachBtn = $("attach-btn");
 const fileInput = $("file-input");
 const attachmentsEl = $("attachments");
 const dropOverlay = $("drop-overlay");
+const endpointSelect = $("endpoint-select");
 const modelSelect = $("model-select");
 const thinkSelect = $("think-select");
 const modeBtn = $("mode-btn");
@@ -367,9 +368,37 @@ function renderModels(models) {
   if (current) modelSelect.value = current;
 }
 
+function renderEndpointOptions(state) {
+  const options = Array.isArray(state.endpoint_options) ? state.endpoint_options : [];
+  const current = state.endpoint;
+  const existing = Array.from(endpointSelect.options).map((opt) => opt.value);
+  const wanted = options.map((opt) => opt.id);
+  if (wanted.includes(current) && !wanted.includes("__current__") && !existing.includes(current)) {
+    wanted.unshift(current);
+    options.unshift({ id: current, base_url: "", model: state.model || "" });
+  }
+  if (JSON.stringify(existing) !== JSON.stringify(wanted)) {
+    endpointSelect.innerHTML = "";
+    for (const option of options) {
+      const el = document.createElement("option");
+      el.value = option.id;
+      el.textContent = option.id;
+      el.title = `${option.base_url} · model: ${option.model}`;
+      endpointSelect.appendChild(el);
+    }
+  }
+  if (current) endpointSelect.value = current;
+  const active = options.find((opt) => opt.id === current);
+  endpointSelect.title = active
+    ? `${active.base_url} · model: ${active.model}`
+    : "Endpoint profile";
+  endpointSelect.disabled = Boolean(state.busy);
+}
+
 function renderState() {
   if (!state) return;
   $("workspace").textContent = `${state.workspace} · ${state.endpoint} · v${state.version}`;
+  renderEndpointOptions(state);
   renderModels(state.models || []);
   if (state.model) modelSelect.value = state.model;
   const thinkValue = state.think === "auto" ? "auto" : state.think === "off" ? "off" : state.think === "on" ? "on" : state.think;
@@ -807,6 +836,11 @@ document.addEventListener("keydown", (event) => {
 });
 
 // ---------- top bar controls ----------
+
+endpointSelect.addEventListener("change", () => {
+  const id = endpointSelect.value;
+  if (id) invoke("switch_endpoint", { id }).catch((error) => showToast(String(error)));
+});
 
 modelSelect.addEventListener("change", () => {
   const id = modelSelect.value;

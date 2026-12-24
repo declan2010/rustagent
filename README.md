@@ -107,6 +107,12 @@ cargo build --release --workspace
   terminal launch or piped/redirected stdin stays on the TUI.
 - **Workspace**: the desktop app uses the current directory as the workspace root;
   set `RUSTAGENT_GUI_ROOT=/path/to/project` when launching it from an icon.
+- **Endpoint & model selectors**: the header switches the active endpoint profile
+  (`ollama`, `strata`, `unsloth`, `openrouter`, `opencode-go`, `cloudflare`,
+  `magnitude`) and the model for that endpoint. Switching persists the profile,
+  base URL, model and think level to `~/.config/rustagent/.env` exactly like the
+  TUI's `/endpoint` and `/model` commands; the previous profile's model/think are
+  restored when switching back.
 - **Approvals**: gated tools (`TERMINAL_MODE=ask`, `SKILLS_MODE=ask`, `MCP_MODE=ask`)
   show an in-window approval dialog with the same questions as the TUI footer.
 
