@@ -1141,6 +1141,51 @@ enum CatalogSource {
 const CLOUDFLARE_MODELS: &[(&str, Option<u64>)] =
     &[("@cf/google/gemma-4-26b-a4b-it", Some(256_000))];
 
+/// Canonical input modalities advertised by a catalog entry. Providers use
+/// different shapes:
+/// - OpenAI/modern: `input_modalities: ["text", "image"]`
+/// - OpenRouter: `architecture.input_modalities: ["text", "image", "file"]`
+/// - OpenCode Go / models.dev: `modalities.input: ["text", "image/png", ...]`
+///
+/// Returns `Some(["text", "image"])` / `Some(["text"])` with only the
+/// modalities this agent understands; unknown entries like `file` are dropped.
+/// `Some(vec![])` means the entry declared inputs but none usable (the caller's
+/// strict check then falls back to the configured modalities).
+fn entry_input_modalities(entry: &Value) -> Option<Vec<String>> {
+    let array = entry
+        .get("input_modalities")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            entry
+                .pointer("/architecture/input_modalities")
+                .and_then(Value::as_array)
+        })
+        .or_else(|| entry.pointer("/modalities/input").and_then(Value::as_array))?;
+    let mut has_text = false;
+    let mut has_image = false;
+    for item in array {
+        let Some(raw) = item.as_str() else { continue };
+        let lower = raw.trim().to_lowercase();
+        if lower == "text" || lower.starts_with("text/") {
+            has_text = true;
+        } else if lower == "image"
+            || lower.starts_with("image/")
+            || lower == "vision"
+            || lower == "vision/image"
+        {
+            has_image = true;
+        }
+    }
+    let mut result = Vec::new();
+    if has_text {
+        result.push("text".to_string());
+    }
+    if has_image {
+        result.push("image".to_string());
+    }
+    Some(result)
+}
+
 pub struct Client {
     pub endpoint: String,
     pub api_key: Option<String>,
@@ -1858,21 +1903,7 @@ impl Client {
                     Some(vec!["text".to_string()])
                 }
             } else {
-                entry
-                    .get("input_modalities")
-                    .and_then(Value::as_array)
-                    .or_else(|| {
-                        entry
-                            .get("architecture")
-                            .and_then(|architecture| architecture.get("input_modalities"))
-                            .and_then(Value::as_array)
-                    })
-                    .map(|array| {
-                        array
-                            .iter()
-                            .filter_map(|item| item.as_str().map(|text| text.to_string()))
-                            .collect::<Vec<_>>()
-                    })
+                entry_input_modalities(&entry)
             };
             let supports_tools = if unsloth {
                 None
@@ -2473,6 +2504,47 @@ mod tests {
         let messages = vec![assistant_with_calls(&["call_0"])];
         let mapped = to_ollama_messages(&messages);
         assert!(mapped[0]["tool_calls"][0]["function"]["arguments"].is_object());
+    }
+
+    #[test]
+    fn catalog_input_modalities_cover_provider_shapes() {
+        // OpenCode Go / models.dev uses modalities.input with MIME subtypes.
+        let opcode = serde_json::json!({
+            "id": "deepseek-v4.1-flash",
+            "modalities": {"input": ["text", "image/jpeg", "image/png"], "output": ["text"]}
+        });
+        assert_eq!(
+            entry_input_modalities(&opcode),
+            Some(vec!["text".to_string(), "image".to_string()])
+        );
+        // OpenRouter includes `file`; only text/image survive.
+        let openrouter = serde_json::json!({
+            "id": "anthropic/claude",
+            "architecture": {"input_modalities": ["text", "image", "file"]}
+        });
+        assert_eq!(
+            entry_input_modalities(&openrouter),
+            Some(vec!["text".to_string(), "image".to_string()])
+        );
+        // Magnitude / OpenAI-style top-level array.
+        let magnitude = serde_json::json!({
+            "id": "local:src-iq2_s:b1badf6c0fc9",
+            "architecture": {"input_modalities": ["text"]}
+        });
+        assert_eq!(
+            entry_input_modalities(&magnitude),
+            Some(vec!["text".to_string()])
+        );
+        // Text-only models stay text-only; unknown-only entries fall back.
+        let text_only = serde_json::json!({"input_modalities": ["text"]});
+        assert_eq!(
+            entry_input_modalities(&text_only),
+            Some(vec!["text".to_string()])
+        );
+        let unknown = serde_json::json!({"architecture": {"input_modalities": ["file"]}});
+        assert_eq!(entry_input_modalities(&unknown), Some(vec![]));
+        let missing = serde_json::json!({"id": "plain"});
+        assert_eq!(entry_input_modalities(&missing), None);
     }
 
     #[test]

@@ -268,6 +268,56 @@ fn publish_models(
     })
 }
 
+/// Applies catalog-declared context window and input modalities to the current
+/// model. Ollama is excluded because its `/api/show` capability snapshot is
+/// authoritative there (handled by `apply_effective_context_window` /
+/// `apply_input_modalities`); every cloud profile plus Unsloth/Magnitude/
+/// Strata advertise this metadata in `/models` in different field shapes,
+/// normalized by the core catalog parser.
+fn apply_catalog_metadata(app: &AppHandle, agent: &mut Agent, models_cache: &[ModelEntry]) {
+    if agent.config.endpoint_profile == EndpointProfile::Ollama {
+        return;
+    }
+    let Some(entry) = models_cache
+        .iter()
+        .find(|entry| entry.id == agent.client.model)
+        .cloned()
+    else {
+        return;
+    };
+    let previous_context = agent.config.context_window;
+    let previous_modalities = agent.config.input_modalities.clone();
+    if agent.switch_model(&entry).is_err() {
+        return;
+    }
+    if agent.config.context_window != previous_context {
+        emit(
+            app,
+            json!({
+                "kind": "notice",
+                "level": "info",
+                "text": format!(
+                    "· context window: {} tokens (declared by the model catalog)",
+                    agent.config.context_window
+                ),
+            }),
+        );
+    }
+    if agent.config.input_modalities != previous_modalities {
+        emit(
+            app,
+            json!({
+                "kind": "notice",
+                "level": "info",
+                "text": format!(
+                    "· input: {} (declared by the model catalog)",
+                    agent.config.input_modalities.join(" · ")
+                ),
+            }),
+        );
+    }
+}
+
 fn status_payload(snapshot: &StatusSnapshot) -> Value {
     json!({
         "kind": "status",
@@ -669,6 +719,7 @@ async fn handle_idle(
                 Ok(models) => {
                     *models_cache = models.clone();
                     publish_models(shared, app, &models);
+                    apply_catalog_metadata(app, agent, models_cache);
                 }
                 Err(error) => {
                     models_cache.clear();
@@ -858,6 +909,7 @@ fn agent_thread(app: AppHandle, shared: Arc<Mutex<PublicState>>, rx: UnboundedRe
             Ok(models) => {
                 models_cache = models;
                 publish_models(&shared, &app, &models_cache);
+                apply_catalog_metadata(&app, &mut agent, &models_cache);
             }
             Err(error) => emit(
                 &app,
