@@ -113,6 +113,9 @@ cargo build --release --workspace
   base URL, model and think level to `~/.config/rustagent/.env` exactly like the
   TUI's `/endpoint` and `/model` commands; the previous profile's model/think are
   restored when switching back.
+- **Copying**: every assistant response has a `Copy` button, every code block has its
+  own `Copy` button, and `Ctrl+Y` copies the latest response (same shortcut as the
+  TUI). Text can also be selected normally with the mouse and copied with `Ctrl+C`.
 - **Approvals**: gated tools (`TERMINAL_MODE=ask`, `SKILLS_MODE=ask`, `MCP_MODE=ask`)
   show an in-window approval dialog with the same questions as the TUI footer.
 

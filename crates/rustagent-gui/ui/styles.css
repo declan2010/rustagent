@@ -420,6 +420,42 @@ kbd {
   font-size: 11px;
 }
 
+.copy-btn {
+  margin-left: auto;
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-family: var(--sans);
+  font-weight: 500;
+  cursor: pointer;
+  opacity: 0.85;
+}
+
+.copy-btn:hover {
+  color: var(--cyan);
+  border-color: rgba(31, 226, 220, 0.45);
+  opacity: 1;
+}
+
+.code-copy {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  padding: 1px 7px;
+  font-size: 10.5px;
+  font-family: var(--sans);
+  cursor: pointer;
+}
+
+.code-copy:hover {
+  color: var(--cyan);
+  border-color: rgba(31, 226, 220, 0.45);
+}
+
 .reasoning {
   margin: 4px 0 10px;
   border: 1px solid var(--border-soft);

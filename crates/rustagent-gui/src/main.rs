@@ -195,6 +195,37 @@ fn clipboard_text() -> Option<String> {
     None
 }
 
+/// Copies text to the desktop clipboard using the first working backend
+/// (wl-copy on Wayland, xclip/xsel on X11). Shared by the core frontend hook
+/// and the GUI's Copy buttons/commands.
+fn clipboard_copy(text: &str) -> Result<String, String> {
+    let backends: [(&str, &[&str]); 3] = [
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for (program, args) in backends {
+        let Ok(mut child) = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(text.as_bytes()).is_ok() {
+                drop(stdin);
+                if child.wait().map(|status| status.success()).unwrap_or(false) {
+                    return Ok(program.to_string());
+                }
+            }
+        }
+    }
+    Err("no clipboard backend available".to_string())
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ClipboardPayload {
@@ -543,31 +574,7 @@ impl Frontend for GuiFrontend {
     }
 
     fn copy_to_clipboard(&self, text: &str) -> Result<String, String> {
-        let backends: [(&str, &[&str]); 3] = [
-            ("wl-copy", &[]),
-            ("xclip", &["-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-        ];
-        for (program, args) in backends {
-            let Ok(mut child) = std::process::Command::new(program)
-                .args(args)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            else {
-                continue;
-            };
-            if let Some(mut stdin) = child.stdin.take() {
-                if stdin.write_all(text.as_bytes()).is_ok() {
-                    drop(stdin);
-                    if child.wait().map(|status| status.success()).unwrap_or(false) {
-                        return Ok(program.to_string());
-                    }
-                }
-            }
-        }
-        Err("no clipboard backend available".to_string())
+        clipboard_copy(text)
     }
 }
 
@@ -1052,6 +1059,11 @@ fn new_chat(ctl: State<'_, AppCtl>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn copy_to_clipboard(text: String) -> Result<String, String> {
+    clipboard_copy(&text)
+}
+
+#[tauri::command]
 fn set_think(level: Option<String>, ctl: State<'_, AppCtl>) -> Result<(), String> {
     ctl.tx
         .send(GuiCommand::SetThink { level })
@@ -1114,7 +1126,8 @@ fn main() {
             new_chat,
             set_think,
             sync_state,
-            read_clipboard
+            read_clipboard,
+            copy_to_clipboard
         ])
         .run(tauri::generate_context!())
         .expect("error while running RustAgent GUI");

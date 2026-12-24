@@ -38,6 +38,7 @@ let lastModelsKey = "";
 let autoScroll = true;
 let lastStatus = { elapsedMs: 0, at: 0, activity: "", rate: null };
 let lastLiveRate = null;
+let lastAssistantRaw = "";
 let toastTimer = null;
 
 // ---------- helpers ----------
@@ -147,7 +148,7 @@ function renderMarkdown(source) {
         const lang = part.lang || "code";
         return `<div class="code-block"><div class="code-head"><span>${escapeHtml(
           lang,
-        )}</span></div><pre><code>${escapeHtml(part.text.replace(/\n$/, ""))}</code></pre></div>`;
+        )}</span><button class="code-copy" type="button" title="Copy code">Copy</button></div><pre><code>${escapeHtml(part.text.replace(/\n$/, ""))}</code></pre></div>`;
       }
       return textBlockToHtml(part.text);
     })
@@ -177,6 +178,24 @@ function showToast(text, ms = 2600) {
   toastTimer = setTimeout(() => {
     toastEl.hidden = true;
   }, ms);
+}
+
+async function copyText(text, label = "Copied") {
+  if (!text) {
+    showToast("Nothing to copy");
+    return;
+  }
+  try {
+    const backend = await invoke("copy_to_clipboard", { text });
+    showToast(`${label} (${backend})`);
+  } catch (error) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(label);
+    } catch (_) {
+      showToast(`Could not copy: ${error}`);
+    }
+  }
 }
 
 // ---------- transcript rendering ----------
@@ -245,8 +264,14 @@ function startRound(model) {
   const status = document.createElement("span");
   status.className = "round-status";
   status.textContent = "streaming…";
+  const copyBtn = document.createElement("button");
+  copyBtn.className = "copy-btn";
+  copyBtn.type = "button";
+  copyBtn.textContent = "Copy";
+  copyBtn.title = "Copy this response to the clipboard";
   head.appendChild(label);
   head.appendChild(status);
+  head.appendChild(copyBtn);
   const contentEl = document.createElement("div");
   contentEl.className = "assistant-content";
   const round = {
@@ -260,6 +285,7 @@ function startRound(model) {
     pendingRender: false,
     raf: null,
   };
+  copyBtn.addEventListener("click", () => copyText(round.raw, "Response copied"));
   root.appendChild(head);
   root.appendChild(contentEl);
   transcriptEl.appendChild(root);
@@ -504,6 +530,7 @@ function handleEvent(e) {
         if (e.status !== "complete") {
           currentRound.root.classList.add("incomplete");
         }
+        if (currentRound.raw) lastAssistantRaw = currentRound.raw;
         currentRound = null;
       }
       break;
@@ -569,6 +596,7 @@ function handleEvent(e) {
       currentRound = null;
       currentSummaryEl = null;
       lastToolCard = null;
+      lastAssistantRaw = "";
       break;
     default:
       break;
@@ -813,6 +841,14 @@ inputEl.addEventListener("keydown", (event) => {
   }
 });
 
+transcriptEl.addEventListener("click", (event) => {
+  const button = event.target.closest(".code-copy");
+  if (!button) return;
+  const block = button.closest(".code-block");
+  const code = block ? block.querySelector("pre code") : null;
+  copyText(code ? code.textContent : "", "Code copied");
+});
+
 document.addEventListener("keydown", (event) => {
   if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "v") {
     event.preventDefault();
@@ -829,6 +865,10 @@ document.addEventListener("keydown", (event) => {
       event.preventDefault();
       invoke("stop").catch(() => {});
     }
+  } else if (event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === "y") {
+    event.preventDefault();
+    const latest = currentRound && currentRound.raw ? currentRound.raw : lastAssistantRaw;
+    copyText(latest, "Response copied");
   } else if (event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === "t") {
     event.preventDefault();
     invoke("cycle_think").catch(() => {});
