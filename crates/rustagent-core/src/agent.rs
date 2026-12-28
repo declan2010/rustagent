@@ -20,7 +20,7 @@ const TOOL_ROUND_LIMIT_NUDGE: &str = "The tool-round budget for this turn is exh
 no more tools can run. Summarize in plain text what you have accomplished so far and what \
 remains to be done.";
 
-const COMMON_PROMPT: &str = "You are RustAgent. Always reply in English. \
+const COMMON_PROMPT: &str = "You are RustAgent. Reply in the user's language. \
 Ground repository claims in inspected files: locate with list_directory or search_files; inspect with read_file. \
 Directory listings provide workspace-relative paths, not contents; Search returns excerpts, not full-file reads. \
 Read relevant context before editing. \
