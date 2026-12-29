@@ -40,10 +40,11 @@ fn endpoint_recovery_delays(recovery_seconds: u64) -> Vec<u64> {
     delays
 }
 
-/// Classifies an endpoint error as retryable. A stream that ended or errored is
-/// only retryable when no delta was emitted yet, so partial output is never
-/// duplicated. Shape/connect/429/5xx errors are always retryable.
-fn is_recoverable_endpoint_error(error: &anyhow::Error, emitted_deltas: usize) -> bool {
+/// Classifies an endpoint error as retryable. A stream that ended or errored
+/// is retryable even after deltas were emitted: the retry re-streams the
+/// answer and the retry loop marks the seam in the UI (the history only keeps
+/// the final attempt). Shape/connect/429/5xx errors are always retryable.
+fn is_recoverable_endpoint_error(error: &anyhow::Error, _emitted_deltas: usize) -> bool {
     let message = error.to_string();
     // An exhausted daily/quota allowance never recovers inside the retry
     // window. Cloudflare's 429 carries "daily free allocation ... neurons";
@@ -60,12 +61,13 @@ fn is_recoverable_endpoint_error(error: &anyhow::Error, emitted_deltas: usize) -
         return true;
     }
     if message.contains("[STREAM_ENDED]") || message.contains("[STREAM_ERROR]") {
-        return emitted_deltas == 0;
+        return true;
     }
-    // A mid-body connection drop (runner crash sending a reset) is only safe
-    // to retry after nothing was streamed to the UI yet.
+    // A mid-body connection drop (runner crash or flaky LAN link sending a
+    // reset). Retrying re-streams the answer; the caller marks the seam in
+    // the UI and the conversation history only keeps the final attempt.
     if message.contains("could not read the streaming response") {
-        return emitted_deltas == 0;
+        return true;
     }
     if message.contains("Could not connect to the OpenAI-compatible endpoint") {
         return true;
@@ -1584,6 +1586,18 @@ impl Client {
                 Ok(completion) => return Ok(completion),
                 Err(error) => {
                     let message = error.to_string();
+                    // A mid-stream connection drop with content already on
+                    // screen: the retry re-streams the whole answer, so mark
+                    // the seam visibly and reset the delta counter for the
+                    // fresh attempt.
+                    if message.contains("could not read the streaming response")
+                        && emitted_deltas.get() > 0
+                    {
+                        on_text_w(
+                            "\n\n··· conexión interrumpida; reintentando (el texto parcial puede repetirse) ···\n\n",
+                        );
+                        emitted_deltas.set(0);
+                    }
                     // Ollama rejects the whole request when `think` is sent to
                     // a model that cannot think. Retry immediately without it
                     // and remember the model: this fires at most once because
@@ -2420,10 +2434,16 @@ mod tests {
             "[STREAM_ENDED] Endpoint stream ended before a complete response was received."
         );
         assert!(is_recoverable_endpoint_error(&ended, 0));
-        assert!(!is_recoverable_endpoint_error(&ended, 5));
+        assert!(is_recoverable_endpoint_error(&ended, 5));
         let stream_err = anyhow::anyhow!("[STREAM_ERROR] Endpoint streaming error: boom");
         assert!(is_recoverable_endpoint_error(&stream_err, 0));
-        assert!(!is_recoverable_endpoint_error(&stream_err, 1));
+        assert!(is_recoverable_endpoint_error(&stream_err, 1));
+        // A mid-stream connection drop retries even after partial output:
+        // the caller marks the seam and the history keeps only the final
+        // attempt.
+        let mid_stream = anyhow::anyhow!("could not read the streaming response");
+        assert!(is_recoverable_endpoint_error(&mid_stream, 0));
+        assert!(is_recoverable_endpoint_error(&mid_stream, 7));
         let shape =
             anyhow::anyhow!("[ENDPOINT_SHAPE] The endpoint did not return a streaming response.");
         assert!(is_recoverable_endpoint_error(&shape, 12));
