@@ -264,19 +264,25 @@ fn sync_public(
         state.think = agent.think_label_string();
         state.local = agent.is_local_endpoint();
         state.input_modalities = agent.config.input_modalities.clone();
-        state.endpoint_options = EndpointProfile::ALL
-            .iter()
-            .map(|profile| EndpointChoice {
-                id: profile.as_str().to_string(),
-                base_url: profile.base_url().to_string(),
-                model: if *profile == agent.config.endpoint_profile {
-                    agent.config.model.clone()
-                } else {
-                    config::saved_model_for(*profile)
-                        .unwrap_or_else(|| profile.default_model().to_string())
-                },
-            })
-            .collect();
+        state.endpoint_options = {
+            let base_urls = config::profile_base_urls();
+            EndpointProfile::ALL
+                .iter()
+                .map(|profile| EndpointChoice {
+                    id: profile.as_str().to_string(),
+                    base_url: base_urls
+                        .get(profile)
+                        .cloned()
+                        .unwrap_or_else(|| format!("set {}", profile.base_url_env_key())),
+                    model: if *profile == agent.config.endpoint_profile {
+                        agent.config.model.clone()
+                    } else {
+                        config::saved_model_for(*profile)
+                            .unwrap_or_else(|| profile.default_model().to_string())
+                    },
+                })
+                .collect()
+        };
         state.version = env!("CARGO_PKG_VERSION").to_string();
         state.busy = busy;
         state.queued = queued;
@@ -709,7 +715,11 @@ async fn handle_idle(
             let model = config::saved_model_for(profile)
                 .unwrap_or_else(|| profile.default_model().to_string());
             let think = config::saved_think_for(profile).or_else(|| profile.default_think());
-            agent.switch_endpoint(profile, &model, think.clone());
+            if let Err(error) = agent.switch_endpoint(profile, &model, think.clone()) {
+                frontend.error(&error.to_string());
+                agent.render_ready(frontend);
+                return;
+            }
             if let Err(error) = config::persist_endpoint(profile, &model, think.as_deref()) {
                 frontend.warning(&format!("· could not save endpoint profile: {error}"));
             }
@@ -737,7 +747,7 @@ async fn handle_idle(
             frontend.info(&format!(
                 "Endpoint switched to {} ({}), model {}.",
                 profile.as_str(),
-                profile.base_url(),
+                agent.config.endpoint.trim_end_matches("/chat/completions"),
                 agent.config.model
             ));
             sync_public(shared, app, agent, false, queued.borrow().len());

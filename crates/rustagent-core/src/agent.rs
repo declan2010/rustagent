@@ -338,8 +338,10 @@ fn model_context_window(configured: u64, declared: Option<u64>) -> u64 {
 /// Context window a profile starts from: local endpoints use the configured
 /// cap; cloud endpoints use the cloud fallback (0 = base). The selected model
 /// can then lower it (local) or override it from the provider catalog (cloud).
-fn context_window_for_profile(profile: EndpointProfile, base: u64, cloud: u64) -> u64 {
-    if is_local_endpoint(profile.base_url()) {
+/// The URL is the one resolved from the environment (`*_BASE_URL`), never a
+/// built-in address.
+fn context_window_for_profile(endpoint: &str, base: u64, cloud: u64) -> u64 {
+    if is_local_endpoint(endpoint) {
         base
     } else if cloud > 0 {
         cloud
@@ -457,9 +459,39 @@ fn build_transcript(messages: &[Message]) -> String {
 }
 
 pub(crate) fn is_local_endpoint(endpoint: &str) -> bool {
-    endpoint.starts_with("http://127.0.0.1")
-        || endpoint.starts_with("http://localhost")
-        || endpoint.starts_with("http://[::1]")
+    let Some((_, rest)) = endpoint.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.trim().trim_end_matches('.').to_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost" || host == "::1" || host == "0.0.0.0" || host == "::" {
+        return true;
+    }
+    if host.ends_with(".local")
+        || host.ends_with(".lan")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+    {
+        return true;
+    }
+    if let Ok(address) = host.parse::<std::net::IpAddr>() {
+        return match address {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+        };
+    }
+    // A single-label hostname (no dot) resolves on the local network.
+    !host.contains('.')
 }
 
 /// MinAgent's Ctrl+T cycle: false → low → medium → high → false. When the
@@ -606,14 +638,18 @@ impl Agent {
     /// Moves the live agent to another endpoint profile. The caller persists
     /// both profiles' models before/after this call; here we only update the
     /// in-memory config/client and drop endpoint-specific capability caches.
+    /// The destination endpoint is resolved from the environment
+    /// (`RUSTAGENT_<PROFILE>_BASE_URL`, then a matching `OPENAI_BASE_URL`), so
+    /// switching never falls back to an address baked into the source.
     pub fn switch_endpoint(
         &mut self,
         profile: EndpointProfile,
         model: &str,
         think: Option<String>,
-    ) {
+    ) -> anyhow::Result<()> {
+        let endpoint = crate::config::profile_chat_endpoint(profile)?;
         self.config.endpoint_profile = profile;
-        self.config.endpoint = profile.chat_endpoint().to_string();
+        self.config.endpoint = endpoint;
         self.config.api_key = crate::config::api_key_for(profile);
         self.config.model = model.to_string();
         self.config.ollama_think = think;
@@ -621,12 +657,14 @@ impl Agent {
         // profile starts from its own configured cap (64k local, cloud fallback
         // for remote). The catalog/model can then adjust it further.
         let (base, cloud) = crate::config::context_windows();
-        self.configured_context_window = context_window_for_profile(profile, base, cloud);
+        self.configured_context_window =
+            context_window_for_profile(&self.config.endpoint, base, cloud);
         self.config.context_window = self.configured_context_window;
         self.client.context_window = self.configured_context_window;
         self.config.input_modalities = self.configured_input_modalities.clone();
         self.client.rebind(&self.config);
         self.reset_usage_tracking();
+        Ok(())
     }
 
     pub fn effective_mode(&self) -> Mode {
@@ -1660,6 +1698,25 @@ mod tests {
     use crate::types::{FunctionCall, ToolCall};
 
     #[test]
+    fn is_local_endpoint_accepts_loopback_lan_and_rejects_the_cloud() {
+        // Loopback, the unspecified address and a LAN server all count as local.
+        assert!(is_local_endpoint("http://127.0.0.1:11434/v1/chat/completions"));
+        assert!(is_local_endpoint("http://localhost:8888/v1/chat/completions"));
+        assert!(is_local_endpoint("http://[::1]:11434/v1/chat/completions"));
+        assert!(is_local_endpoint("http://0.0.0.0:8085/v1/chat/completions"));
+        assert!(is_local_endpoint("http://192.168.2.114:11434/v1/chat/completions"));
+        assert!(is_local_endpoint("http://10.0.0.7:10100/inference/v1/chat/completions"));
+        assert!(is_local_endpoint("http://172.16.0.2:8085/v1/chat/completions"));
+        assert!(is_local_endpoint("http://gpu-box:11434/v1/chat/completions"));
+        assert!(is_local_endpoint("http://ollama.local:11434/v1/chat/completions"));
+        // Public cloud hosts stay remote, and garbage is never local.
+        assert!(!is_local_endpoint("https://openrouter.ai/api/v1/chat/completions"));
+        assert!(!is_local_endpoint("https://opencode.ai/inference/go/openai/v1/chat/completions"));
+        assert!(!is_local_endpoint("https://8.8.8.8/v1/chat/completions"));
+        assert!(!is_local_endpoint("not-a-url"));
+    }
+
+    #[test]
     fn response_tags_count_only_text_responses() {
         let messages = vec![
             Message::system("sys"),
@@ -1884,11 +1941,28 @@ mod context_window_tests {
     #[test]
     fn effective_context_window_local_caps_cloud_takes_declared() {
         // Switching profiles: local starts from 64k, remote from the cloud cap.
-        assert_eq!(context_window_for_profile(EndpointProfile::Ollama, 65_536, 131_072), 65_536);
-        assert_eq!(context_window_for_profile(EndpointProfile::StrataLocal, 65_536, 131_072), 65_536);
-        assert_eq!(context_window_for_profile(EndpointProfile::Unsloth, 65_536, 131_072), 65_536);
-        assert_eq!(context_window_for_profile(EndpointProfile::OpenCodeGo, 65_536, 131_072), 131_072);
-        assert_eq!(context_window_for_profile(EndpointProfile::OpenRouter, 65_536, 0), 65_536);
+        // The URL comes from the environment, so the test spells out the
+        // addresses the user would configure for each profile.
+        assert_eq!(
+            context_window_for_profile("http://127.0.0.1:11434/v1/chat/completions", 65_536, 131_072),
+            65_536
+        );
+        assert_eq!(
+            context_window_for_profile("http://192.168.2.114:8085/v1/chat/completions", 65_536, 131_072),
+            65_536
+        );
+        assert_eq!(
+            context_window_for_profile("http://127.0.0.1:8888/v1/chat/completions", 65_536, 131_072),
+            65_536
+        );
+        assert_eq!(
+            context_window_for_profile("https://opencode.ai/inference/go/openai/v1/chat/completions", 65_536, 131_072),
+            131_072
+        );
+        assert_eq!(
+            context_window_for_profile("https://openrouter.ai/api/v1/chat/completions", 65_536, 0),
+            65_536
+        );
         // Local: the model can shrink the configured cap, never raise it.
         assert_eq!(effective_context_window(true, 65_536, Some(262_144)), 65_536);
         assert_eq!(effective_context_window(true, 65_536, Some(32_768)), 32_768);

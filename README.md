@@ -65,7 +65,7 @@ ollama pull qwen3:0.6b
 # RustAgent reads config from ~/.config/rustagent/.env (or a project .env):
 mkdir -p ~/.config/rustagent
 cat > ~/.config/rustagent/.env <<'EOF'
-OPENAI_BASE_URL=http://127.0.0.1:11434/v1
+RUSTAGENT_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1
 OPENAI_MODEL=qwen3:0.6b
 OPENAI_CONTEXT_WINDOW=65536
 OPENAI_OLLAMA_THINK=low
@@ -145,7 +145,8 @@ to the binary.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible base URL |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible base URL (used directly when no `RUSTAGENT_ENDPOINT_PROFILE` is set, and as a fallback for the profile it matches) |
+| `RUSTAGENT_<PROFILE>_BASE_URL` | none for local profiles | Base URL of an endpoint profile: `RUSTAGENT_OLLAMA_BASE_URL`, `RUSTAGENT_STRATA_BASE_URL`, `RUSTAGENT_UNSLOTH_BASE_URL`, `RUSTAGENT_OPENROUTER_BASE_URL`, `RUSTAGENT_CLOUDFLARE_BASE_URL`, `RUSTAGENT_OPENCODE_GO_BASE_URL`, `RUSTAGENT_MAGNITUDE_BASE_URL`. No local address is compiled into the binary |
 | `OPENAI_API_KEY` | unset | Bearer token |
 | `OPENAI_MODEL` | required | Model identifier |
 | `OPENAI_CONTEXT_WINDOW` | `262144` | Context window cap; local Ollama models also clamp to their declared maximum |
@@ -180,15 +181,35 @@ the snapshot (cloud, non-Ollama) keep the configured value unchanged.
 between profiles. Each profile keeps its own default model and think state persisted in
 `~/.config/rustagent/.env`:
 
-| # | Profile | Base URL | Transport | Key env |
+| # | Profile | Base URL variable | Transport | Key env |
 | --- | --- | --- | --- | --- |
-| 1 | `ollama` | `http://127.0.0.1:11434/v1` | OpenAI-compatible; native `/api/chat` when a think level is set | — |
-| 2 | `strata` | `http://127.0.0.1:8085/v1` | OpenAI-compatible (`rustingstrata serve`) | `RUSTAGENT_STRATA_*` |
-| 3 | `unsloth` | `http://127.0.0.1:8888/v1` | OpenAI-compatible (llama.cpp studio) | `RUSTAGENT_UNSLOTH_*` |
-| 4 | `openrouter` | remote | OpenAI-compatible | `RUSTAGENT_OPENROUTER_KEY` |
-| 5 | `opencode-go` | remote | OpenAI-compatible | `OPENCODE_API_KEY` |
-| 6 | `cloudflare` | remote | OpenAI-compatible | `RUSTAGENT_CLOUDFLARE_KEY` |
-| 7 | `magnitude` | `http://127.0.0.1:10100/inference/v1` | OpenAI-compatible (`magnitude serve`) | `RUSTAGENT_MAGNITUDE_*` |
+| 1 | `ollama` | `RUSTAGENT_OLLAMA_BASE_URL` | OpenAI-compatible; native `/api/chat` when a think level is set | — |
+| 2 | `strata` | `RUSTAGENT_STRATA_BASE_URL` | OpenAI-compatible (`rustingstrata serve`) | `RUSTAGENT_STRATA_*` |
+| 3 | `unsloth` | `RUSTAGENT_UNSLOTH_BASE_URL` | OpenAI-compatible (llama.cpp studio) | `RUSTAGENT_UNSLOTH_*` |
+| 4 | `openrouter` | `RUSTAGENT_OPENROUTER_BASE_URL` (default `https://openrouter.ai/api/v1`) | OpenAI-compatible | `RUSTAGENT_OPENROUTER_KEY` |
+| 5 | `opencode-go` | `RUSTAGENT_OPENCODE_GO_BASE_URL` (default `https://opencode.ai/inference/go/openai/v1`) | OpenAI-compatible | `OPENCODE_API_KEY` |
+| 6 | `cloudflare` | `RUSTAGENT_CLOUDFLARE_BASE_URL` | OpenAI-compatible | `RUSTAGENT_CLOUDFLARE_KEY` |
+| 7 | `magnitude` | `RUSTAGENT_MAGNITUDE_BASE_URL` | OpenAI-compatible (`magnitude serve`) | `RUSTAGENT_MAGNITUDE_*` |
+
+No endpoint address is compiled into the binary: every profile's URL is read from
+`RUSTAGENT_<PROFILE>_BASE_URL` (process environment or any `.env` file), and a
+matching `OPENAI_BASE_URL` is used as a fallback when the profile variable is unset.
+Pointing a profile at `127.0.0.1`, at a tunnel, or at a server on the LAN is therefore
+a config change — no rebuild. A local profile with no URL configured is reported when
+it is selected, and the selectors show `set RUSTAGENT_<PROFILE>_BASE_URL` instead of an
+address. Example for a GPU box on the LAN:
+
+```sh
+RUSTAGENT_OLLAMA_BASE_URL=http://192.168.2.114:11434/v1
+RUSTAGENT_STRATA_BASE_URL=http://192.168.2.114:8085/v1
+RUSTAGENT_UNSLOTH_BASE_URL=http://192.168.2.114:8888/v1
+RUSTAGENT_MAGNITUDE_BASE_URL=http://192.168.2.114:10100/inference/v1
+```
+
+Loopback, private/LAN IPs (`10.x`, `172.16-31.x`, `192.168.x`), `.local`/`.lan`
+hostnames and single-label hostnames are treated as local endpoints: they use
+`OPENAI_CONTEXT_WINDOW` and the local thinking/modality probes. Public hosts use
+`OPENAI_CONTEXT_WINDOW_CLOUD`.
 
 Per-profile overrides: `RUSTAGENT_<PROFILE>_MODEL` (default model) and
 `RUSTAGENT_<PROFILE>_THINK` (off/on/low/medium/high/auto where the backend supports it);
@@ -197,7 +218,8 @@ control maps to OpenAI-style `enable_thinking` / `reasoning_effort` fields, so `
 cycles work the same way as on Ollama. Magnitude maps thinking to `reasoning_effort`
 (`off` → `none`, `low` → `low`, `on`/`medium`/`high` → `high`, `xhigh` → `xhigh`); its
 server default is `high`, so the profile defaults to `false` (`none`) to keep the measured
-fast path. The Magnitude server (`magnitude serve`) must be running on port 10100.
+fast path. The Magnitude server (`magnitude serve`) must be running on its configured
+address.
 
 ### Commands
 

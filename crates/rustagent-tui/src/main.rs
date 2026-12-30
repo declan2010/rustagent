@@ -102,6 +102,15 @@ async fn run() -> Result<()> {
         println!(
             "  OPENAI_BASE_URL      OpenAI-compatible endpoint (default: https://api.openai.com/v1)"
         );
+        println!(
+            "  RUSTAGENT_<PROFILE>_BASE_URL  Endpoint per profile (ollama, strata, unsloth,"
+        );
+        println!(
+            "                       openrouter, cloudflare, opencode-go, magnitude); overrides OPENAI_BASE_URL"
+        );
+        println!(
+            "                       when the active profile is selected. No address is compiled in"
+        );
         println!("  OPENAI_API_KEY       Bearer token, when the endpoint requires one");
         println!("  OPENAI_MODEL         Model identifier (required)");
         println!("  OPENAI_CONTEXT_WINDOW Context window in tokens (default: 262144)");
@@ -658,6 +667,10 @@ async fn select_endpoint_interactive(
         .unwrap_or(0);
     let mut selected = current_index;
     let len = profiles.len();
+    // Resolved per-profile addresses come from the environment, so the
+    // selector shows the real endpoint (or the variable to set) instead of a
+    // built-in loopback URL.
+    let base_urls = config::profile_base_urls();
     agent.set_activity(&frontend, "Select endpoint", agent.last_rate);
     let mut transcript = Some(query_cursor(stdin).await);
     loop {
@@ -671,12 +684,11 @@ async fn select_endpoint_interactive(
                     config::saved_model_for(*profile)
                         .unwrap_or_else(|| profile.default_model().to_string())
                 };
-                format!(
-                    "{:<8} {}  · model: {}",
-                    profile.as_str(),
-                    profile.base_url(),
-                    model
-                )
+                let address = base_urls
+                    .get(profile)
+                    .cloned()
+                    .unwrap_or_else(|| format!("set {}", profile.base_url_env_key()));
+                format!("{:<8} {}  · model: {}", profile.as_str(), address, model)
             })
             .collect();
         let panel = ui::endpoint_panel(&labels, current_index, selected, columns);
@@ -790,7 +802,11 @@ async fn handle_endpoint(
     let model =
         config::saved_model_for(profile).unwrap_or_else(|| profile.default_model().to_string());
     let think = config::saved_think_for(profile).or_else(|| profile.default_think());
-    agent.switch_endpoint(profile, &model, think.clone());
+    if let Err(error) = agent.switch_endpoint(profile, &model, think.clone()) {
+        ui::print_error(&error.to_string());
+        agent.set_activity(&frontend, "Ready", agent.last_rate);
+        return;
+    }
     if let Err(error) = config::persist_endpoint(profile, &model, think.as_deref()) {
         ui::print_error(&format!("· could not save endpoint profile: {error}"));
     }
@@ -805,7 +821,7 @@ async fn handle_endpoint(
         ui::success_bold(&format!(
             "Endpoint switched to {} ({}).",
             profile.as_str(),
-            profile.base_url()
+            agent.config.endpoint.trim_end_matches("/chat/completions")
         ))
     );
     ui::print_banner(

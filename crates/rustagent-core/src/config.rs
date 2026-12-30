@@ -84,27 +84,7 @@ impl EndpointProfile {
     }
 
     pub fn from_endpoint(endpoint: &str) -> Self {
-        let lower = endpoint.to_lowercase();
-        if lower.contains(":8888") || lower.contains("unsloth") {
-            Self::Unsloth
-        } else if lower.contains(":8085") || lower.contains("rusting_strata") || lower.contains("strata") {
-            // The rustingstrata serve lives on :8085. Match it before the
-            // Ollama fallback or "strata" paths would ride the local profile.
-            Self::StrataLocal
-        } else if lower.contains(":10100") || lower.contains("magnitude") {
-            // Magnitude serve listens on :10100 with an OpenAI-compatible API.
-            Self::Magnitude
-        } else if lower.contains("opecode-") || lower.contains("opencode.ai") {
-            // OpenCode Go (opencode.ai/inference/go/...). Antes del fallback
-            // Ollama: "opencode.ai" no debe caer en el perfil local.
-            Self::OpenCodeGo
-        } else if lower.contains("openrouter.ai") || lower.contains("openrouter") {
-            Self::OpenRouter
-        } else if lower.contains("cloudflare.com") || lower.contains("cloudflare") {
-            Self::Cloudflare
-        } else {
-            Self::Ollama
-        }
+        profile_of_url(endpoint).unwrap_or(Self::Ollama)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -119,31 +99,33 @@ impl EndpointProfile {
         }
     }
 
-    pub fn base_url(self) -> &'static str {
+    /// Environment variable that holds this profile's base URL.
+    pub fn base_url_env_key(self) -> &'static str {
         match self {
-            Self::Ollama => "http://127.0.0.1:11434/v1",
-            Self::Unsloth => "http://127.0.0.1:8888/v1",
-            Self::OpenRouter => "https://openrouter.ai/api/v1",
-            Self::Cloudflare => {
-                "https://api.cloudflare.com/client/v4/accounts/7f246735ad91a5e48bb06730471b671b/ai/v1"
-            }
-            Self::StrataLocal => "http://127.0.0.1:8085/v1",
-            Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
-            Self::Magnitude => "http://127.0.0.1:10100/inference/v1",
+            Self::Ollama => "RUSTAGENT_OLLAMA_BASE_URL",
+            Self::StrataLocal => "RUSTAGENT_STRATA_BASE_URL",
+            Self::Unsloth => "RUSTAGENT_UNSLOTH_BASE_URL",
+            Self::OpenRouter => "RUSTAGENT_OPENROUTER_BASE_URL",
+            Self::Cloudflare => "RUSTAGENT_CLOUDFLARE_BASE_URL",
+            Self::OpenCodeGo => "RUSTAGENT_OPENCODE_GO_BASE_URL",
+            Self::Magnitude => "RUSTAGENT_MAGNITUDE_BASE_URL",
         }
     }
 
-    pub fn chat_endpoint(self) -> &'static str {
+    /// Provider URL used when neither the profile variable nor a matching
+    /// `OPENAI_BASE_URL` is set. Cloud providers have one fixed public API, so
+    /// their URL stays as a fallback; local servers (ollama, strata, unsloth,
+    /// magnitude) and Cloudflare (whose path carries the account id) have
+    /// none: their address lives in `RUSTAGENT_<PROFILE>_BASE_URL`, so pointing
+    /// RustAgent at `127.0.0.1` or at another machine on the LAN is an
+    /// environment change, never a rebuild.
+    pub fn default_base_url(self) -> Option<&'static str> {
         match self {
-            Self::Ollama => "http://127.0.0.1:11434/v1/chat/completions",
-            Self::Unsloth => "http://127.0.0.1:8888/v1/chat/completions",
-            Self::OpenRouter => "https://openrouter.ai/api/v1/chat/completions",
-            Self::Cloudflare => {
-                "https://api.cloudflare.com/client/v4/accounts/7f246735ad91a5e48bb06730471b671b/ai/v1/chat/completions"
+            Self::OpenRouter => Some("https://openrouter.ai/api/v1"),
+            Self::OpenCodeGo => Some("https://opencode.ai/inference/go/openai/v1"),
+            Self::Ollama | Self::StrataLocal | Self::Unsloth | Self::Cloudflare | Self::Magnitude => {
+                None
             }
-            Self::StrataLocal => "http://127.0.0.1:8085/v1/chat/completions",
-            Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1/chat/completions",
-            Self::Magnitude => "http://127.0.0.1:10100/inference/v1/chat/completions",
         }
     }
 
@@ -227,6 +209,44 @@ impl EndpointProfile {
             Self::Magnitude => "RUSTAGENT_MAGNITUDE_THINK",
         }
     }
+}
+
+/// Recognizes a profile from a URL. The service's own name in the path or
+/// host is checked first, then the conventional port, and finally the cloud
+/// provider hosts. Returns `None` for an unrecognized URL.
+pub fn profile_of_url(endpoint: &str) -> Option<EndpointProfile> {
+    let lower = endpoint.to_lowercase();
+    if lower.contains("strata") {
+        return Some(EndpointProfile::StrataLocal);
+    }
+    if lower.contains("unsloth") {
+        return Some(EndpointProfile::Unsloth);
+    }
+    if lower.contains("magnitude") {
+        return Some(EndpointProfile::Magnitude);
+    }
+    if lower.contains("opencode.ai") || lower.contains("opencode-go") {
+        return Some(EndpointProfile::OpenCodeGo);
+    }
+    if lower.contains("openrouter") {
+        return Some(EndpointProfile::OpenRouter);
+    }
+    if lower.contains("cloudflare") {
+        return Some(EndpointProfile::Cloudflare);
+    }
+    if lower.contains(":8085") {
+        return Some(EndpointProfile::StrataLocal);
+    }
+    if lower.contains(":8888") {
+        return Some(EndpointProfile::Unsloth);
+    }
+    if lower.contains(":10100") {
+        return Some(EndpointProfile::Magnitude);
+    }
+    if lower.contains(":11434") || lower.contains("ollama") {
+        return Some(EndpointProfile::Ollama);
+    }
+    None
 }
 
 #[derive(Clone, Debug)]
@@ -424,6 +444,113 @@ fn make_endpoint(base_url: &str) -> Result<String> {
     }
 }
 
+/// Validates that `base_url` looks like an HTTP(S) origin, so a typo in a
+/// `*_BASE_URL` variable fails at startup with a clear message instead of
+/// producing a confusing connection error later.
+fn validate_base_url(name: &str, base_url: &str) -> Result<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        bail!("{name} must be a valid HTTP or HTTPS URL.");
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        bail!("{name} must include a host.");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolves the base URL for `profile` from the environment, never from the
+/// source: `RUSTAGENT_<PROFILE>_BASE_URL` wins, then `OPENAI_BASE_URL` when it
+/// points at the same server as the profile (port marker or provider host),
+/// then the provider's built-in URL for cloud profiles that have one.
+fn resolve_profile_base_url(
+    profile: EndpointProfile,
+    env: &HashMap<String, String>,
+) -> Result<Option<String>> {
+    let var = profile.base_url_env_key();
+    for name in [var, "OPENAI_BASE_URL"] {
+        let Some(value) = env
+            .get(name)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let normalized = validate_base_url(name, value)?;
+        if name == "OPENAI_BASE_URL"
+            && profile_marker(profile).is_some()
+            && !url_matches_profile(profile, &normalized)
+        {
+            continue;
+        }
+        return Ok(Some(normalized));
+    }
+    Ok(profile.default_base_url().map(str::to_string))
+}
+
+/// Marker used to recognize a profile inside an already configured URL: the
+/// service's default port, or the provider's host for cloud profiles.
+fn profile_marker(profile: EndpointProfile) -> Option<&'static str> {
+    match profile {
+        EndpointProfile::Ollama => Some(":11434"),
+        EndpointProfile::StrataLocal => Some(":8085"),
+        EndpointProfile::Unsloth => Some(":8888"),
+        EndpointProfile::Magnitude => Some(":10100"),
+        EndpointProfile::OpenRouter => Some("openrouter.ai"),
+        EndpointProfile::OpenCodeGo => Some("opencode.ai"),
+        EndpointProfile::Cloudflare => Some("cloudflare.com"),
+    }
+}
+
+fn url_matches_profile(profile: EndpointProfile, url: &str) -> bool {
+    let lower = url.to_lowercase();
+    if let Some(marker) = profile_marker(profile) {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    EndpointProfile::from_endpoint(url) == profile
+}
+
+/// Resolved base URL per profile for the current environment (process, project
+/// `.env`, user config, binary `.env`). Profiles whose URL is missing come back
+/// as absent; the selectors use this to show real addresses and to explain
+/// what is missing instead of a hardcoded loopback URL.
+pub fn profile_base_urls() -> HashMap<EndpointProfile, String> {
+    let (env, _) = merged_env();
+    EndpointProfile::ALL
+        .iter()
+        .filter_map(|profile| {
+            resolve_profile_base_url(*profile, &env)
+                .ok()
+                .flatten()
+                .map(|url| (*profile, url))
+        })
+        .collect()
+}
+
+/// Base URL for one profile, or `None` when nothing is configured for it.
+pub fn profile_base_url(profile: EndpointProfile) -> Option<String> {
+    let (env, _) = merged_env();
+    resolve_profile_base_url(profile, &env).ok().flatten()
+}
+
+/// Chat-completions endpoint for a profile, resolved from the environment.
+/// Errors with the variable the user has to set when the profile has no URL.
+pub fn profile_chat_endpoint(profile: EndpointProfile) -> Result<String> {
+    let base = profile_base_url(profile).ok_or_else(|| {
+        anyhow!(
+            "No base URL configured for profile {}. Set {} in the environment \
+             or in a .env file, or set OPENAI_BASE_URL pointing at that server.",
+            profile.as_str(),
+            profile.base_url_env_key()
+        )
+    })?;
+    make_endpoint(&base)
+}
+
 /// Path to the user-level RustAgent config file (`~/.config/rustagent/.env`).
 pub fn global_config_path() -> Option<PathBuf> {
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
@@ -468,11 +595,17 @@ pub fn persist_endpoint(
         .to_string();
     let mut values = vec![
         ("RUSTAGENT_ENDPOINT_PROFILE", profile.as_str().to_string()),
-        ("OPENAI_BASE_URL", profile.base_url().to_string()),
         ("OPENAI_MODEL", model.to_string()),
         (profile.model_env_key(), model.to_string()),
         (profile.think_env_key(), think_value),
     ];
+    // The endpoint itself comes from the environment. Persist the resolved
+    // address under the profile's own variable only when it is already
+    // configured, so a profile without a URL is never saved as a built-in
+    // address.
+    if let Some(base) = profile_base_url(profile) {
+        values.push((profile.base_url_env_key(), base));
+    }
     // Local profiles share the literal `ollama` token. Remote profiles keep
     // their dedicated key variable, so never overwrite `OPENAI_API_KEY` with it.
     if !profile.is_remote() {
@@ -630,10 +763,22 @@ pub fn load() -> Result<Config> {
         Some(raw) => EndpointProfile::parse(raw)?,
         None => EndpointProfile::from_endpoint(&configured_endpoint),
     };
-    // A named profile owns its endpoint. This keeps `/endpoint` switches
-    // consistent even if an older OPENAI_BASE_URL remains in the config file.
+    // A named profile owns its endpoint, resolved from the environment:
+    // `RUSTAGENT_<PROFILE>_BASE_URL` first, then a matching `OPENAI_BASE_URL`,
+    // then the provider's built-in URL when it has one. Local profile URLs
+    // never live in the source, so choosing between this machine and a server
+    // on the LAN (or a tunnel) is a config change, not a rebuild.
     let endpoint = if env.contains_key("RUSTAGENT_ENDPOINT_PROFILE") {
-        make_endpoint(endpoint_profile.base_url())?
+        make_endpoint(
+            &resolve_profile_base_url(endpoint_profile, &env)?.ok_or_else(|| {
+                anyhow!(
+                    "No base URL configured for profile {}. Set {} in the environment \
+                     or in a .env file, or set OPENAI_BASE_URL pointing at that server.",
+                    endpoint_profile.as_str(),
+                    endpoint_profile.base_url_env_key()
+                )
+            })?,
+        )?
     } else {
         configured_endpoint
     };
@@ -1007,6 +1152,100 @@ mod tests {
     }
 
     #[test]
+    fn profile_urls_resolve_from_the_environment() {
+        let env = |pairs: &[(&str, &str)]| -> std::collections::HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect()
+        };
+        // The profile's own variable wins and is normalized to a base URL.
+        let values = env(&[("RUSTAGENT_OLLAMA_BASE_URL", "http://192.168.2.114:11434/v1/")]);
+        assert_eq!(
+            resolve_profile_base_url(EndpointProfile::Ollama, &values)
+                .unwrap()
+                .unwrap(),
+            "http://192.168.2.114:11434/v1"
+        );
+        // Nothing configured for a local profile: no built-in loopback URL.
+        assert_eq!(
+            resolve_profile_base_url(EndpointProfile::StrataLocal, &values).unwrap(),
+            None
+        );
+        // OPENAI_BASE_URL feeds the matching profile when it points at it.
+        let values = env(&[("OPENAI_BASE_URL", "http://192.168.2.114:8085/v1")]);
+        assert_eq!(
+            resolve_profile_base_url(EndpointProfile::StrataLocal, &values)
+                .unwrap()
+                .unwrap(),
+            "http://192.168.2.114:8085/v1"
+        );
+        // ...but never leaks into a different profile.
+        assert_eq!(
+            resolve_profile_base_url(EndpointProfile::Magnitude, &values).unwrap(),
+            None
+        );
+        // Cloud profiles keep their public API as fallback.
+        assert_eq!(
+            resolve_profile_base_url(EndpointProfile::OpenRouter, &values)
+                .unwrap()
+                .unwrap(),
+            "https://openrouter.ai/api/v1"
+        );
+        // A malformed URL in the profile variable is reported, not ignored.
+        let values = env(&[("RUSTAGENT_UNSLOTH_BASE_URL", "192.168.2.114:8888/v1")]);
+        assert!(resolve_profile_base_url(EndpointProfile::Unsloth, &values).is_err());
+    }
+
+    #[test]
+    fn profile_of_url_recognizes_names_ports_and_cloud_hosts() {
+        assert_eq!(
+            profile_of_url("http://192.168.2.114:11434/v1/chat/completions"),
+            Some(EndpointProfile::Ollama)
+        );
+        assert_eq!(
+            profile_of_url("http://192.168.2.114:8085/v1/chat/completions"),
+            Some(EndpointProfile::StrataLocal)
+        );
+        assert_eq!(
+            profile_of_url("http://192.168.2.114:8888/v1/chat/completions"),
+            Some(EndpointProfile::Unsloth)
+        );
+        assert_eq!(
+            profile_of_url("http://192.168.2.114:10100/inference/v1/chat/completions"),
+            Some(EndpointProfile::Magnitude)
+        );
+        assert_eq!(
+            profile_of_url("https://openrouter.ai/api/v1"),
+            Some(EndpointProfile::OpenRouter)
+        );
+        assert_eq!(
+            profile_of_url("https://opencode.ai/inference/go/openai/v1"),
+            Some(EndpointProfile::OpenCodeGo)
+        );
+        assert_eq!(
+            profile_of_url("https://api.cloudflare.com/client/v4/accounts/x/ai/v1"),
+            Some(EndpointProfile::Cloudflare)
+        );
+        assert_eq!(profile_of_url("http://192.168.2.9:7000/v1"), None);
+    }
+
+    #[test]
+    fn local_profile_urls_have_no_built_in_address() {
+        for profile in [
+            EndpointProfile::Ollama,
+            EndpointProfile::StrataLocal,
+            EndpointProfile::Unsloth,
+            EndpointProfile::Magnitude,
+            EndpointProfile::Cloudflare,
+        ] {
+            assert_eq!(profile.default_base_url(), None, "{profile:?}");
+            assert!(profile.base_url_env_key().starts_with("RUSTAGENT_"));
+            assert!(profile.base_url_env_key().ends_with("_BASE_URL"));
+        }
+    }
+
+    #[test]
     fn cloud_profiles_parse_detect_and_use_dedicated_keys() {
         assert_eq!(
             EndpointProfile::parse("openrouter").unwrap(),
@@ -1081,14 +1320,12 @@ mod tests {
             EndpointProfile::Magnitude.as_str(),
             "magnitude"
         );
+        // Local profile URLs come from the environment, never from the source.
         assert_eq!(
-            EndpointProfile::Magnitude.base_url(),
-            "http://127.0.0.1:10100/inference/v1"
+            EndpointProfile::Magnitude.base_url_env_key(),
+            "RUSTAGENT_MAGNITUDE_BASE_URL"
         );
-        assert_eq!(
-            EndpointProfile::Magnitude.chat_endpoint(),
-            "http://127.0.0.1:10100/inference/v1/chat/completions"
-        );
+        assert_eq!(EndpointProfile::Magnitude.default_base_url(), None);
         assert_eq!(
             EndpointProfile::Magnitude.default_model(),
             MAGNITUDE_SWIFT_MODEL
